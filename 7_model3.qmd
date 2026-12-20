@@ -1,0 +1,1147 @@
+---
+title: "7. Model Specification 3 — Strategic Effects (2SLS)"
+author: "Zane Williams"
+format: html
+execute:
+  eval: false
+---
+
+# 7. Model Specification 3 — Strategic Effects (2SLS)
+
+This notebook estimates **Specification 3** of the empirical strategy: the **intensive-margin strategic effect** of Ecological ICMS (ICMS-E) fiscal transfers on annual natural-vegetation-to-anthropic land cover conversion ($\Delta L_{i,t}$, expressed as a percentage of municipal area) among municipalities that **already held at least one Conservation Unit (UC) prior to enactment** across the **6 core ICMS-E states** (`PR, MG, RS, PE, MS, RJ`).
+
+The endogenous treatment intensity regressor ($\rho_{i,t}^{\text{share}}$) measures **UC ICMS-E Relative to Pre-Treatment-Predicted Total ICMS**, instrumented by the statutory category-weighted leave-neighborhood-out shift-share instrument ($Z_{i,t}^{\text{weighted}}$) constructed in `3_final_data_harmonization.qmd`.
+
+Key methodological alignments with Notebooks 3–6:
+
+1. **Statutory-Weighted & Non-APA Instruments:** Uses `z_uc_weighted_share` (primary) and `z_uc_noapa_share` (robustness), alongside unweighted `z_uc_all_share` in the first-stage diagnostic table.
+2. **Right-Tail Variance Robustness:** Estimates 2SLS using winsorized `rho_uc_share_norm_w99` (primary), logged `rho_uc_share_norm_log1p`, and raw `rho_uc_share_norm`, controlling for lagged unprotected and protected undeveloped land shares (`u_unprotected_lag1_share + u_protected_lag1_share`).
+3. **Border-Stability Companions:** Evaluates the **Full Sample** alongside the **`unchanged_1991_2025`** primary border-stable companion (matching Spec 3's 1991+ fiscal window) and the **`unchanged_1980_2025`** companion (for direct comparison with Specifications 1 and 2).
+4. **Fixed Effects & Spatial/Serial Inference:** Estimates baseline `code_muni + biome_year` FE and `code_muni + state_year` FE robustness, reporting municipality-clustered, two-way clustered (`code_muni + state_year`), Driscoll-Kraay (`DK(3)`), and 100 km Conley spatial HAC standard errors, VCOV-adjusted Kleibergen-Paap / Wald first-stage $F$-statistics (`ivwald`), and exact closed-form municipality-clustered Anderson-Rubin (AR) 95% confidence sets.
+5. **Pooled 2 $\times$ 2 Heterogeneity & Panel Diagnostics:** Estimates 2SLS and `+1 SD` reduced-form effects across the four baseline UC Share $\times$ Baseline Production quadrants (`group4_pooled_icms`, mapped to Notebook 6's exact quadrant labels) and runs within-municipality AR(1) and year-by-year standardized Queen-contiguity Moran's $I$ residual diagnostics under both `Biome × Year FE` and `State × Year FE`.
+
+**Reproducibility note:** This notebook runs entirely in R (`tidyverse`, `fixest`, `scales`, `knitr`, `patchwork`, `sf`) using the finalized panels in `data/analysis/` and cleaned geospatial files in `data/clean/` with zero external API calls. All random-seed permutation draws (`SEED <- 20260401L`, matching Notebooks 5 and 6) are fixed for exact reproducibility.
+
+---
+
+## 1. Setup, Theme, & Helper Functions
+
+**Overview:**
+
+1. Load `tidyverse`, `fixest`, `scales`, `knitr`, and `patchwork`, and set `SEED <- 20260401L`.
+2. Define standardized `data/analysis/`, `data/clean/`, `output/figures/`, and `output/tables/` paths, the 6-color forest-green/burnt-orange palette (`PAL`), and the finalized `theme_icmse()` plotting theme.
+3. Register reusable helpers for dual `.png`/`.pdf` saving (`save_fig()`), standalone `*_caption.tex` export (`write_caption_tex()`), and LaTeX formatting (`fmt_num()`, `fmt_stars()`, `wrap_resizebox()`).
+
+```{r}
+#| label: spec3-setup
+#| message: false
+#| warning: false
+
+library(tidyverse)
+library(fixest)
+library(scales)
+library(knitr)
+library(patchwork)
+
+# Reproducibility seed (aligned with Notebooks 5 & 6)
+SEED <- 20260401L
+set.seed(SEED)
+
+# Directories (aligned with Notebooks 3–6)
+ANALYSIS_DIR <- file.path("data", "analysis")
+CLEAN_DIR    <- file.path("data", "clean")
+FIG_DIR      <- file.path("output", "figures")
+TAB_DIR      <- file.path("output", "tables")
+
+dir.create(FIG_DIR, recursive = TRUE, showWarnings = FALSE)
+dir.create(TAB_DIR, recursive = TRUE, showWarnings = FALSE)
+
+# Input panel & geospatial paths (from Notebooks 2 & 3)
+SPEC3_FULL_PATH     <- file.path(ANALYSIS_DIR, "spec3_iv_2sls_all_uc.csv")
+SPEC3_UNCH1991_PATH <- file.path(ANALYSIS_DIR, "spec3_iv_2sls_all_uc_unchanged1991.csv")
+SPEC3_UNCH1980_PATH <- file.path(ANALYSIS_DIR, "spec3_iv_2sls_all_uc_unchanged.csv")
+QUEEN_NEIGH_PATH    <- file.path(CLEAN_DIR, "br_muni_contiguity_queen.csv")
+MUNI_GPKG_PATH      <- file.path(CLEAN_DIR, "br_municipalities_2025_epsg4326.gpkg")
+STATES_GPKG_PATH    <- file.path("data", "raw", "geospatial", "br_states_2020_simplified.gpkg")
+
+# Finalized 6-color palette (aligned with Notebooks 4–6: green = Full/ICMS-E, orange = contrast)
+PAL <- c(
+  primary_dark    = "#0C1E14",
+  primary         = "#1A3E28",
+  primary_light   = "#508858",
+  secondary_dark  = "#8C3A0E",
+  secondary       = "#C95C1D",
+  secondary_light = "#FFB48B"
+)
+
+# Finalized paper theme (aligned with Notebooks 4–6)
+theme_icmse <- function(base_size = 11) {
+  theme_minimal(base_size = base_size) +
+    theme(
+      plot.title         = element_text(face = "bold", size = base_size + 1.5, color = "#111827", margin = margin(b = 6)),
+      plot.subtitle      = element_blank(),
+      plot.caption       = element_blank(),
+      axis.title         = element_text(color = "#111827", size = base_size),
+      axis.text          = element_text(color = "#1F2937", size = base_size - 1),
+      axis.line          = element_line(color = "#000000", linewidth = 0.55),
+      axis.ticks         = element_line(color = "#000000", linewidth = 0.45),
+      axis.ticks.length  = unit(0.14, "cm"),
+      panel.grid.major.y = element_line(color = "#CBD5E1", linetype = "longdash", linewidth = 0.40),
+      panel.grid.major.x = element_blank(),
+      panel.grid.minor   = element_blank(),
+      legend.position    = "bottom",
+      legend.title       = element_blank(),
+      legend.key         = element_rect(fill = "transparent", color = NA),
+      legend.background  = element_rect(fill = "transparent", color = NA),
+      legend.box.margin  = margin(t = 2, r = 0, b = 0, l = 0),
+      strip.background   = element_blank(),
+      strip.text         = element_text(face = "bold", color = "#111827", size = base_size)
+    )
+}
+
+# Dual PNG + vector PDF exporter (aligned with Notebooks 5 & 6)
+save_fig <- function(plot_obj, stem, width = 8.5, height = 4.8, dpi = 320) {
+  ggsave(file.path(FIG_DIR, paste0(stem, ".png")), plot = plot_obj, width = width, height = height, dpi = dpi, bg = "white")
+  ggsave(file.path(FIG_DIR, paste0(stem, ".pdf")), plot = plot_obj, width = width, height = height, device = cairo_pdf, bg = "white")
+  invisible(stem)
+}
+
+write_caption_tex <- function(stem, note_body) {
+  lines <- c(
+    "\\par\\vspace{0.35em}",
+    "\\begin{minipage}{\\linewidth}",
+    "\\footnotesize",
+    paste0("\\textit{Notes:} ", note_body),
+    "\\end{minipage}"
+  )
+  writeLines(lines, file.path(FIG_DIR, paste0(stem, "_caption.tex")))
+}
+
+fmt_num <- function(x, digits = 4) {
+  ifelse(is.na(x) | !is.finite(x), "--", formatC(x, format = "f", digits = digits))
+}
+
+fmt_stars <- function(p) {
+  case_when(
+    is.na(p)  ~ "",
+    p < 0.01  ~ "***",
+    p < 0.05  ~ "**",
+    p < 0.10  ~ "*",
+    TRUE      ~ ""
+  )
+}
+
+# Wrap wide LaTeX tabular inside \resizebox{\textwidth}{!}{...}
+wrap_resizebox <- function(tex_str) {
+  tex_str <- sub("\\\\begin\\{tabular\\}", "\\\\resizebox{\\\\textwidth}{!}{%\n\\\\begin{tabular}", tex_str)
+  tex_str <- sub("\\\\end\\{tabular\\}", "\\\\end{tabular}%\n}", tex_str)
+  tex_str
+}
+```
+
+---
+
+## 2. Data Loading, Centroid Attachment, & Sample Verification
+
+**Overview:**
+
+1. Load all three finalized Specification 3 CSV panels (`spec3_iv_2sls_all_uc.csv`, `spec3_iv_2sls_all_uc_unchanged1991.csv`, `spec3_iv_2sls_all_uc_unchanged.csv`) with `guess_max = Inf`.
+2. Attach municipal centroid coordinates (`lat`, `lon`) from `br_municipalities_2025_epsg4326.gpkg` (when `sf` is available) to support native `fixest` Conley spatial HAC standard errors.
+3. Standardize `code_muni`, `uf`, `year`, `biome_year`, `state_year`, percentage-scaled outcome `delta_l_pct = 100 * delta_l_share`, and verify zero duplicate `(code_muni, year)` keys and zero `AM`/`RR` rows.
+
+```{r}
+#| label: spec3-load-samples
+
+# Extract municipal centroids once for Conley spatial HAC standard errors
+muni_coords <- tibble(code_muni = character(), lon = numeric(), lat = numeric())
+if (file.exists(MUNI_GPKG_PATH) && requireNamespace("sf", quietly = TRUE)) {
+  old_s2 <- sf::sf_use_s2(FALSE)
+  muni_cent <- suppressWarnings(
+    sf::st_read(MUNI_GPKG_PATH, quiet = TRUE) |>
+      mutate(code_muni = str_pad(as.character(code_muni), 7, pad = "0")) |>
+      sf::st_point_on_surface()
+  )
+  xy <- sf::st_coordinates(muni_cent)
+  muni_coords <- tibble(
+    code_muni = muni_cent$code_muni,
+    lon       = as.numeric(xy[, 1]),
+    lat       = as.numeric(xy[, 2])
+  ) |>
+    distinct(code_muni, .keep_all = TRUE)
+  sf::sf_use_s2(old_s2)
+}
+
+prep_spec3_panel <- function(path) {
+  stopifnot(file.exists(path))
+  df <- read_csv(path, show_col_types = FALSE, guess_max = Inf) |>
+    mutate(
+      code_muni   = str_pad(as.character(code_muni), 7, pad = "0"),
+      uf          = as.character(uf),
+      year        = as.integer(year),
+      delta_l_pct = 100.0 * as.numeric(delta_l_share)
+    )
+
+  if (!("biome_year" %in% names(df))) df <- mutate(df, biome_year = paste0(biome_primary, "_", year))
+  if (!("state_year" %in% names(df))) df <- mutate(df, state_year = paste0(uf, "_", year))
+
+  stopifnot("rho_uc_share_norm" %in% names(df))
+  if (!("rho_uc_share_norm_w99" %in% names(df))) {
+    p99 <- quantile(df$rho_uc_share_norm, 0.99, na.rm = TRUE)
+    df <- mutate(df, rho_uc_share_norm_w99 = pmin(rho_uc_share_norm, p99))
+  }
+  if (!("rho_uc_share_norm_log1p" %in% names(df))) {
+    df <- mutate(df, rho_uc_share_norm_log1p = log1p(pmax(rho_uc_share_norm, 0)))
+  }
+
+  if (nrow(muni_coords) > 0L) {
+    df <- df |>
+      select(-any_of(c("lon", "lat"))) |>
+      left_join(muni_coords, by = "code_muni")
+  }
+
+  df <- arrange(df, code_muni, year)
+
+  stopifnot(
+    nrow(df) == nrow(distinct(df, code_muni, year)),
+    !any(df$uf %in% c("AM", "RR"))
+  )
+  df
+}
+
+df_s3_full     <- prep_spec3_panel(SPEC3_FULL_PATH)
+df_s3_unch1991 <- prep_spec3_panel(SPEC3_UNCH1991_PATH)
+df_s3_unch1980 <- prep_spec3_panel(SPEC3_UNCH1980_PATH)
+
+sample_overview <- tibble(
+  sample      = c("Full Sample", "Unchanged Borders (1991-2025)", "Unchanged Borders (1980-2025)"),
+  n_obs       = c(nrow(df_s3_full), nrow(df_s3_unch1991), nrow(df_s3_unch1980)),
+  n_muni      = c(n_distinct(df_s3_full$code_muni),
+                  n_distinct(df_s3_unch1991$code_muni),
+                  n_distinct(df_s3_unch1980$code_muni)),
+  year_min    = c(min(df_s3_full$year), min(df_s3_unch1991$year), min(df_s3_unch1980$year)),
+  year_max    = c(max(df_s3_full$year), max(df_s3_unch1991$year), max(df_s3_unch1980$year)),
+  mean_dl_pct = c(mean(df_s3_full$delta_l_pct, na.rm = TRUE),
+                  mean(df_s3_unch1991$delta_l_pct, na.rm = TRUE),
+                  mean(df_s3_unch1980$delta_l_pct, na.rm = TRUE))
+)
+
+cat("=== SPEC 3 SAMPLE COUNTS ===\n")
+print(sample_overview, width = Inf)
+```
+
+---
+
+## 3. Pooled 2SLS Estimation, Clustered First-Stage $F$-Statistics, & Robustness
+
+**Overview:**
+
+1. Define `compute_ar_inference()` using exact closed-form Fieller quadratic inversion matched to `fixest`'s small-sample cluster variance and $t_{G-1}$ critical value, so bounded intervals, disjoint rays (`Disjoint / Unbounded`), and full-line (`Unbounded`) weak-IV confidence sets are classified without grid-capping artifacts and agree exactly with `AR p` at the 5% threshold.
+2. Define `run_iv_spec()` to estimate OLS, First Stage, Reduced Form, and 2SLS via `fixest::feols()` with lagged undeveloped-land controls (`u_unprotected_lag1_share + u_protected_lag1_share`), extracting municipality-clustered, two-way (`code_muni + state_year`), Driscoll-Kraay (`DK(3)`), and 100 km Conley spatial HAC standard errors, and VCOV-adjusted Kleibergen-Paap / Wald first-stage $F$-statistics (`ivwald`).
+3. Export `output/tables/tab_spec3_pooled_2sls.csv` and `.tex` (wrapped in `\resizebox{\textwidth}{!}{...}`) alongside `output/tables/tab_spec3_first_stage_f.csv` and `.tex`.
+
+```{r}
+#| label: spec3-pooled-2sls
+
+# Exact closed-form clustered Anderson-Rubin (Fieller) 95% confidence set
+compute_ar_inference <- function(data, y_var, x_var, z_var, fe_str,
+                                 controls = c("u_unprotected_lag1_share", "u_protected_lag1_share"),
+                                 cluster_var = "code_muni") {
+  fe_vars <- trimws(strsplit(fe_str, "\\+")[[1]])
+  d <- data |>
+    filter(if_all(all_of(c(y_var, x_var, z_var, controls)), is.finite)) |>
+    filter(if_all(all_of(unique(c(fe_vars, cluster_var))), ~ !is.na(.x)))
+
+  ctrl_rhs <- if (length(controls) > 0L) paste(controls, collapse = " + ") else "1"
+  rf_rhs   <- if (length(controls) > 0L) paste(c(z_var, controls), collapse = " + ") else z_var
+
+  # Exact reduced-form test at H0: beta = 0 via fixest
+  rf_fml  <- as.formula(paste0(y_var, " ~ ", rf_rhs, " | ", fe_str))
+  rf_mod  <- fixest::feols(rf_fml, data = d, cluster = as.formula(paste0("~", cluster_var)), notes = FALSE)
+  rf_coef <- as.numeric(coef(rf_mod)[z_var])
+  rf_se   <- as.numeric(fixest::se(rf_mod)[z_var])
+  ar_p0   <- as.numeric(fixest::pvalue(rf_mod)[z_var])
+
+  # Align sample to exact non-singleton estimation rows used by rf_mod
+  if (!is.null(rf_mod$obs_selection$obsRemoved) && length(rf_mod$obs_selection$obsRemoved) > 0L) {
+    d <- d[rf_mod$obs_selection$obsRemoved, , drop = FALSE]
+  }
+
+  cl_vec <- d[[cluster_var]]
+  G      <- n_distinct(cl_vec)
+  if (G < 2L || !is.finite(rf_se) || rf_se <= 0) {
+    return(list(rf_coef = rf_coef, rf_se = rf_se, ar_p0 = ar_p0,
+                ar_ci_lo = NA_real_, ar_ci_hi = NA_real_, ar_type = "unbounded"))
+  }
+
+  # Partial out controls + FE once
+  y_tilde <- as.numeric(stats::residuals(
+    fixest::feols(as.formula(paste0(y_var, " ~ ", ctrl_rhs, " | ", fe_str)), data = d, fixef.rm = "none", notes = FALSE)
+  ))
+  x_tilde <- as.numeric(stats::residuals(
+    fixest::feols(as.formula(paste0(x_var, " ~ ", ctrl_rhs, " | ", fe_str)), data = d, fixef.rm = "none", notes = FALSE)
+  ))
+  z_tilde <- as.numeric(stats::residuals(
+    fixest::feols(as.formula(paste0(z_var, " ~ ", ctrl_rhs, " | ", fe_str)), data = d, fixef.rm = "none", notes = FALSE)
+  ))
+
+  zz <- sum(z_tilde^2)
+  if (!is.finite(zz) || zz <= 0) {
+    return(list(rf_coef = rf_coef, rf_se = rf_se, ar_p0 = ar_p0,
+                ar_ci_lo = NA_real_, ar_ci_hi = NA_real_, ar_type = "unbounded"))
+  }
+
+  gy <- sum(z_tilde * y_tilde) / zz
+  gx <- sum(z_tilde * x_tilde) / zz
+  ey <- y_tilde - gy * z_tilde
+  ex <- x_tilde - gx * z_tilde
+
+  sy <- as.numeric(tapply(z_tilde * ey, cl_vec, sum))
+  sx <- as.numeric(tapply(z_tilde * ex, cl_vec, sum))
+
+  Syy <- sum(sy^2)
+  Sxy <- sum(sy * sx)
+  Sxx <- sum(sx^2)
+
+  # Exact small-sample cluster scaling factor matching fixest::se(rf_mod)[z_var]
+  if (!is.finite(Syy) || Syy <= 0) {
+    return(list(rf_coef = rf_coef, rf_se = rf_se, ar_p0 = ar_p0,
+                ar_ci_lo = NA_real_, ar_ci_hi = NA_real_, ar_type = "unbounded"))
+  }
+  v_scale <- (rf_se^2) / Syy
+  t_crit  <- stats::qt(0.975, df = G - 1L)
+  k2      <- (t_crit^2) * v_scale
+
+  # Quadratic inequality: A * b^2 + B * b + C <= 0
+  A <- gx^2 - k2 * Sxx
+  B <- -2 * gx * gy + 2 * k2 * Sxy
+  C <- gy^2 - k2 * Syy
+  D <- B^2 - 4 * A * C
+
+  if (A > 0 && D >= 0) {
+    roots <- sort(c((-B - sqrt(D)) / (2 * A), (-B + sqrt(D)) / (2 * A)))
+    ar_lo   <- roots[1]
+    ar_hi   <- roots[2]
+    ar_type <- "bounded"
+  } else if (A <= 0 && D > 0) {
+    ar_lo   <- NA_real_
+    ar_hi   <- NA_real_
+    ar_type <- "disjoint"
+  } else {
+    ar_lo   <- NA_real_
+    ar_hi   <- NA_real_
+    ar_type <- "unbounded"
+  }
+
+  list(rf_coef = rf_coef, rf_se = rf_se, ar_p0 = ar_p0,
+       ar_ci_lo = ar_lo, ar_ci_hi = ar_hi, ar_type = ar_type)
+}
+
+fmt_ar_ci <- function(lo, hi, type) {
+  case_when(
+    type == "bounded"  ~ paste0("[", fmt_num(lo, 3), ", ", fmt_num(hi, 3), "]"),
+    type == "disjoint" ~ "Disjoint / Unbounded",
+    TRUE               ~ "Unbounded"
+  )
+}
+
+run_iv_spec <- function(data, spec_id, label, sample_label, y_var = "delta_l_pct",
+                        x_var = "rho_uc_share_norm_w99", z_var = "z_uc_weighted_share",
+                        fe_str = "code_muni + biome_year",
+                        controls = c("u_unprotected_lag1_share", "u_protected_lag1_share")) {
+  fe_vars <- trimws(strsplit(fe_str, "\\+")[[1]])
+  d <- data |>
+    filter(if_all(all_of(c(y_var, x_var, z_var, controls)), is.finite)) |>
+    filter(if_all(all_of(unique(c(fe_vars, "code_muni", "state_year", "year"))), ~ !is.na(.x)))
+
+  ctrl_rhs <- if (length(controls) > 0L) paste(controls, collapse = " + ") else "1"
+  ols_rhs  <- if (length(controls) > 0L) paste(c(x_var, controls), collapse = " + ") else x_var
+  fs_rhs   <- if (length(controls) > 0L) paste(c(z_var, controls), collapse = " + ") else z_var
+
+  # 1. OLS
+  ols_fml <- as.formula(paste0(y_var, " ~ ", ols_rhs, " | ", fe_str))
+  m_ols   <- fixest::feols(ols_fml, data = d, cluster = ~ code_muni, notes = FALSE)
+
+  # 2. First stage
+  fs_fml  <- as.formula(paste0(x_var, " ~ ", fs_rhs, " | ", fe_str))
+  m_fs    <- fixest::feols(fs_fml, data = d, cluster = ~ code_muni, notes = FALSE)
+
+  # 3. 2SLS (Muni, 2-Way, Driscoll-Kraay lag 3, and 100 km Conley spatial HAC)
+  iv_fml    <- as.formula(paste0(y_var, " ~ ", ctrl_rhs, " | ", fe_str, " | ", x_var, " ~ ", z_var))
+  m_iv_muni <- fixest::feols(iv_fml, data = d, cluster = ~ code_muni, notes = FALSE)
+  m_iv_2way <- fixest::feols(iv_fml, data = d, cluster = ~ code_muni + state_year, notes = FALSE)
+  m_iv_dk   <- fixest::feols(iv_fml, data = d, panel.id = ~ code_muni + year, vcov = fixest::DK(3), notes = FALSE)
+
+  fit_var <- paste0("fit_", x_var)
+  beta_iv <- as.numeric(coef(m_iv_muni)[fit_var])
+  se_muni <- as.numeric(fixest::se(m_iv_muni)[fit_var])
+  se_2way <- as.numeric(fixest::se(m_iv_2way)[fit_var])
+  se_dk   <- as.numeric(fixest::se(m_iv_dk)[fit_var])
+  p_muni  <- as.numeric(fixest::pvalue(m_iv_muni)[fit_var])
+
+  se_conley <- NA_real_
+  if (all(c("lat", "lon") %in% names(d)) && all(is.finite(d$lat)) && all(is.finite(d$lon))) {
+    se_conley <- tryCatch({
+      m_iv_c <- suppressWarnings(fixest::feols(
+        iv_fml, data = d,
+        vcov = fixest::vcov_conley(lat = "lat", lon = "lon", cutoff = 100),
+        notes = FALSE
+      ))
+      as.numeric(fixest::se(m_iv_c)[fit_var])
+    }, error = function(e) NA_real_)
+  }
+
+  # VCOV-adjusted (clustered) Kleibergen-Paap / Wald first-stage F-statistics
+  ivf_muni <- as.numeric(fixest::fitstat(m_iv_muni, "ivwald")$ivwald1$stat)
+  ivf_2way <- as.numeric(fixest::fitstat(m_iv_2way, "ivwald")$ivwald1$stat)
+
+  ar <- compute_ar_inference(
+    data = d, y_var = y_var, x_var = x_var, z_var = z_var, fe_str = fe_str,
+    controls = controls
+  )
+
+  list(
+    model_iv_muni = m_iv_muni,
+    summary = tibble(
+      spec_id       = spec_id,
+      label         = label,
+      sample        = sample_label,
+      x_var         = x_var,
+      z_var         = z_var,
+      fe            = fe_str,
+      n_obs         = stats::nobs(m_iv_muni),
+      n_muni        = n_distinct(d$code_muni),
+      z_sd          = stats::sd(d[[z_var]], na.rm = TRUE),
+      ols_coef      = as.numeric(coef(m_ols)[x_var]),
+      ols_se        = as.numeric(fixest::se(m_ols)[x_var]),
+      fs_coef       = as.numeric(coef(m_fs)[z_var]),
+      fs_se         = as.numeric(fixest::se(m_fs)[z_var]),
+      fs_f_muni     = ivf_muni,
+      fs_f_2way     = ivf_2way,
+      rf_coef       = ar$rf_coef,
+      rf_se_muni    = ar$rf_se,
+      iv_coef       = beta_iv,
+      iv_se_muni    = se_muni,
+      iv_se_2way    = se_2way,
+      iv_se_dk      = se_dk,
+      iv_se_conley  = se_conley,
+      iv_p_muni     = p_muni,
+      ar_p0         = ar$ar_p0,
+      ar_ci_lo      = ar$ar_ci_lo,
+      ar_ci_hi      = ar$ar_ci_hi,
+      ar_type       = ar$ar_type
+    )
+  )
+}
+
+pooled_specs <- list(
+  list(data = df_s3_full,     id = "3A",  label = "Full: Winsorized rho (Main)",        sample = "Full",          x = "rho_uc_share_norm_w99",   z = "z_uc_weighted_share", fe = "code_muni + biome_year"),
+  list(data = df_s3_full,     id = "3B",  label = "Full: Log(1 + rho)",                 sample = "Full",          x = "rho_uc_share_norm_log1p", z = "z_uc_weighted_share", fe = "code_muni + biome_year"),
+  list(data = df_s3_full,     id = "3C",  label = "Full: Raw rho",                      sample = "Full",          x = "rho_uc_share_norm",       z = "z_uc_weighted_share", fe = "code_muni + biome_year"),
+  list(data = df_s3_full,     id = "3D",  label = "Full: Non-APA Instrument",           sample = "Full",          x = "rho_uc_share_norm_w99",   z = "z_uc_noapa_share",    fe = "code_muni + biome_year"),
+  list(data = df_s3_full,     id = "3E",  label = "Full: State x Year FE",              sample = "Full",          x = "rho_uc_share_norm_w99",   z = "z_uc_weighted_share", fe = "code_muni + state_year"),
+  list(data = df_s3_unch1991, id = "3F",  label = "Unchanged 1991: Winsorized rho",     sample = "Unchanged1991", x = "rho_uc_share_norm_w99",   z = "z_uc_weighted_share", fe = "code_muni + biome_year"),
+  list(data = df_s3_unch1991, id = "3G",  label = "Unchanged 1991: Log(1 + rho)",       sample = "Unchanged1991", x = "rho_uc_share_norm_log1p", z = "z_uc_weighted_share", fe = "code_muni + biome_year"),
+  list(data = df_s3_unch1991, id = "3H",  label = "Unchanged 1991: Non-APA Instrument", sample = "Unchanged1991", x = "rho_uc_share_norm_w99",   z = "z_uc_noapa_share",    fe = "code_muni + biome_year"),
+  list(data = df_s3_unch1991, id = "3I",  label = "Unchanged 1991: State x Year FE",    sample = "Unchanged1991", x = "rho_uc_share_norm_w99",   z = "z_uc_weighted_share", fe = "code_muni + state_year"),
+  list(data = df_s3_unch1980, id = "3J",  label = "Unchanged 1980: Winsorized rho",     sample = "Unchanged1980", x = "rho_uc_share_norm_w99",   z = "z_uc_weighted_share", fe = "code_muni + biome_year"),
+  list(data = df_s3_full,     id = "3.0", label = "Full: Unweighted CNUC (Diagnostic)", sample = "Full",          x = "rho_uc_share_norm_w99",   z = "z_uc_all_share",      fe = "code_muni + biome_year")
+)
+
+pooled_runs <- map(pooled_specs, function(sp) {
+  run_iv_spec(
+    data = sp$data, spec_id = sp$id, label = sp$label, sample_label = sp$sample,
+    x_var = sp$x, z_var = sp$z, fe_str = sp$fe
+  )
+})
+
+spec3_pooled_tbl <- map_dfr(pooled_runs, "summary")
+m_main_2sls      <- pooled_runs[[1]]$model_iv_muni
+m_state_2sls     <- pooled_runs[[5]]$model_iv_muni
+
+write_csv(spec3_pooled_tbl, file.path(TAB_DIR, "tab_spec3_pooled_2sls.csv"))
+
+clean_tex_desc <- function(x) {
+  x |>
+    str_replace_all("rho", "$\\\\rho$") |>
+    str_replace_all(" x ", " $\\\\times$ ")
+}
+
+# Table S3.1: Main 2SLS Results (booktabs LaTeX, wrapped in \resizebox)
+spec3_pooled_tex_df <- spec3_pooled_tbl |>
+  filter(spec_id != "3.0") |>
+  transmute(
+    Spec          = spec_id,
+    Description   = clean_tex_desc(label),
+    Obs.          = scales::comma(n_obs),
+    `FS $F$`      = fmt_num(fs_f_muni, 1),
+    `2SLS (\\%)`  = paste0(fmt_num(iv_coef, 4), fmt_stars(iv_p_muni)),
+    `SE (Muni)`   = paste0("(", fmt_num(iv_se_muni, 4), ")"),
+    `SE (2-Way)`  = paste0("(", fmt_num(iv_se_2way, 4), ")"),
+    `SE (DK)`     = paste0("(", fmt_num(iv_se_dk, 4), ")"),
+    `SE (Conley)` = paste0("(", fmt_num(iv_se_conley, 4), ")"),
+    `AR $p$`      = fmt_num(ar_p0, 3),
+    `AR 95\\% CI` = fmt_ar_ci(ar_ci_lo, ar_ci_hi, ar_type)
+  )
+
+spec3_pooled_tex <- knitr::kable(
+  spec3_pooled_tex_df,
+  format   = "latex",
+  booktabs = TRUE,
+  escape   = FALSE,
+  align    = c("l", "l", "r", "r", "r", "r", "r", "r", "r", "r", "c"),
+  caption  = "Specification 3 (2SLS): Effect of UC ICMS-E Relative to Pre-Treatment-Predicted Total ICMS on Annual Land Use Conversion (\\% of Municipal Area)"
+) |>
+  as.character() |>
+  wrap_resizebox()
+
+writeLines(spec3_pooled_tex, file.path(TAB_DIR, "tab_spec3_pooled_2sls.tex"))
+
+# Table S3.2: First-Stage Instrument Strength Comparison
+spec3_fs_tbl <- spec3_pooled_tbl |>
+  select(spec_id, label, sample, n_obs, n_muni, fs_coef, fs_se, fs_f_muni, fs_f_2way)
+
+write_csv(spec3_fs_tbl, file.path(TAB_DIR, "tab_spec3_first_stage_f.csv"))
+
+spec3_fs_tex <- knitr::kable(
+  spec3_fs_tbl |>
+    transmute(
+      Spec           = spec_id,
+      Description    = clean_tex_desc(label),
+      Obs.           = scales::comma(n_obs),
+      Munis          = scales::comma(n_muni),
+      `FS Slope`     = fmt_num(fs_coef, 3),
+      `FS SE (Muni)` = paste0("(", fmt_num(fs_se, 3), ")"),
+      `$F$ (Muni)`   = fmt_num(fs_f_muni, 1),
+      `$F$ (2-Way)`  = fmt_num(fs_f_2way, 1)
+    ),
+  format   = "latex",
+  booktabs = TRUE,
+  escape   = FALSE,
+  align    = c("l", "l", "r", "r", "r", "r", "r", "r"),
+  caption  = "Specification 3: First-Stage Instrument Strength (Clustered Kleibergen-Paap / Wald $F$-Statistics)"
+)
+writeLines(as.character(spec3_fs_tex), file.path(TAB_DIR, "tab_spec3_first_stage_f.tex"))
+
+cat("=== SPEC 3 POOLED 2SLS SUMMARY (EXACT FIELLER AR & CONLEY SE) ===\n")
+print(spec3_pooled_tbl |> select(spec_id, label, n_obs, fs_f_muni, iv_coef, iv_se_muni, iv_se_conley, ar_p0, ar_ci_lo, ar_ci_hi, ar_type), width = Inf)
+```
+
+---
+
+## 4. Pooled 2 $\times$ 2 Heterogeneity (Baseline UC Share $\times$ Baseline Production)
+
+**Overview:**
+
+1. Estimate Specification 3 (`rho_uc_share_norm_w99` instrumented by `z_uc_weighted_share`, `code_muni + biome_year` FE, plus lagged undeveloped-land controls) separately across the four `group4_pooled_icms` quadrants on both the **Full Sample** and the **Unchanged 1991–2025** companion panel.
+2. Scale the reduced-form column by the within-quadrant SD of $Z_{i,t}^{\text{weighted}}$ (`+1 SD RF (%)`) so Table S3.3 and Figure S3.2 Panel B report identical units, and report exact closed-form Anderson-Rubin 95% confidence sets.
+3. Export `output/tables/tab_spec3_quadrant_2sls.csv` and `output/tables/tab_spec3_quadrant_2sls.tex` (`booktabs = TRUE`).
+
+```{r}
+#| label: spec3-quadrant-2sls
+
+QUAD_LEVELS <- c(
+  "Low UC / Low Production",
+  "Low UC / High Production",
+  "High UC / Low Production",
+  "High UC / High Production"
+)
+
+clean_quad_label <- function(x) {
+  case_when(
+    str_detect(x, regex("Low.*UC.*Low.*Prod",   ignore_case = TRUE)) ~ "Low UC / Low Production",
+    str_detect(x, regex("Low.*UC.*High.*Prod",  ignore_case = TRUE)) ~ "Low UC / High Production",
+    str_detect(x, regex("High.*UC.*Low.*Prod",  ignore_case = TRUE)) ~ "High UC / Low Production",
+    str_detect(x, regex("High.*UC.*High.*Prod", ignore_case = TRUE)) ~ "High UC / High Production",
+    TRUE ~ as.character(x)
+  )
+}
+
+run_quadrant_battery <- function(df, sample_label) {
+  stopifnot("group4_pooled_icms" %in% names(df))
+  d_q <- df |>
+    filter(!is.na(group4_pooled_icms)) |>
+    mutate(quadrant_clean = clean_quad_label(group4_pooled_icms))
+
+  map_dfr(QUAD_LEVELS, function(qv) {
+    sub_df <- filter(d_q, quadrant_clean == qv)
+    res <- run_iv_spec(
+      data = sub_df,
+      spec_id = paste0(sample_label, "_", qv),
+      label = qv,
+      sample_label = sample_label,
+      x_var = "rho_uc_share_norm_w99",
+      z_var = "z_uc_weighted_share",
+      fe_str = "code_muni + biome_year"
+    )
+    res$summary |>
+      mutate(
+        quadrant  = qv,
+        rf_sd_est = rf_coef * z_sd,
+        rf_sd_se  = rf_se_muni * z_sd
+      )
+  })
+}
+
+spec3_quad_tbl <- bind_rows(
+  run_quadrant_battery(df_s3_full, "Full Sample"),
+  run_quadrant_battery(df_s3_unch1991, "Unchanged 1991-2025")
+) |>
+  mutate(quadrant = factor(quadrant, levels = QUAD_LEVELS)) |>
+  arrange(sample, quadrant)
+
+write_csv(spec3_quad_tbl, file.path(TAB_DIR, "tab_spec3_quadrant_2sls.csv"))
+
+spec3_quad_tex_df <- spec3_quad_tbl |>
+  transmute(
+    Sample            = sample,
+    Quadrant          = as.character(quadrant),
+    Obs.              = scales::comma(n_obs),
+    `FS $F$`          = fmt_num(fs_f_muni, 1),
+    `$+1$ SD RF (\\%)` = paste0(fmt_num(rf_sd_est, 3), fmt_stars(ar_p0)),
+    `2SLS (\\%)`      = paste0(fmt_num(iv_coef, 4), fmt_stars(iv_p_muni)),
+    `SE (Muni)`       = paste0("(", fmt_num(iv_se_muni, 4), ")"),
+    `AR $p$`          = fmt_num(ar_p0, 3),
+    `AR 95\\% CI`     = fmt_ar_ci(ar_ci_lo, ar_ci_hi, ar_type)
+  )
+
+spec3_quad_tex <- knitr::kable(
+  spec3_quad_tex_df,
+  format   = "latex",
+  booktabs = TRUE,
+  escape   = FALSE,
+  align    = c("l", "l", "r", "r", "r", "r", "r", "r", "c"),
+  caption  = "Specification 3: Pooled 2 $\\times$ 2 Heterogeneity 2SLS and $+1$ SD Reduced-Form Estimates (Baseline UC Share $\\times$ Baseline Production)"
+) |>
+  as.character() |>
+  wrap_resizebox()
+
+writeLines(spec3_quad_tex, file.path(TAB_DIR, "tab_spec3_quadrant_2sls.tex"))
+
+cat("=== SPEC 3 POOLED 2x2 QUADRANT SUMMARY ===\n")
+print(spec3_quad_tbl |> select(sample, quadrant, n_obs, fs_f_muni, rf_sd_est, iv_coef, ar_p0, ar_type), width = Inf)
+```
+
+---
+
+## 5. Residual Diagnostics (AR(1) Serial Correlation & Year-by-Year Panel Moran's $I$)
+
+**Overview:**
+
+1. Test within-municipality AR(1) serial correlation on second-stage 2SLS residuals for both `3A (Biome × Year FE)` and `3E (State × Year FE)` using municipality-clustered standard errors.
+2. Standardize each municipality's residual by its own time-series standard deviation ($\hat{\varepsilon}_{i,t} / \hat{\sigma}_i$) to remove cross-municipality heteroskedasticity, then run a 999-permutation Queen-contiguity Moran's $I$ test **separately for each year $t$** (avoiding the mechanical $\bar{\hat{\varepsilon}}_i = 0$ artifact of municipality fixed effects).
+3. Export `output/tables/tab_spec3_moran_by_year.csv`, `output/tables/tab_spec3_residual_diagnostics.csv`, and `output/tables/tab_spec3_residual_diagnostics.tex`.
+
+```{r}
+#| label: spec3-residual-diagnostics
+
+# Helper: extract residuals, AR(1), and year-by-year standardized panel Moran's I
+run_resid_diagnostics <- function(df, model_obj, q_edges_all, spec_label, n_perm = 999L, seed = SEED) {
+  d_est <- df |>
+    filter(
+      is.finite(delta_l_pct),
+      is.finite(rho_uc_share_norm_w99),
+      is.finite(z_uc_weighted_share),
+      is.finite(u_unprotected_lag1_share),
+      is.finite(u_protected_lag1_share)
+    )
+  if (!is.null(model_obj$obs_selection$obsRemoved) && length(model_obj$obs_selection$obsRemoved) > 0L) {
+    d_est <- d_est[model_obj$obs_selection$obsRemoved, , drop = FALSE]
+  }
+  stopifnot(nrow(d_est) == length(stats::residuals(model_obj)))
+
+  d_est <- d_est |>
+    mutate(resid_iv = as.numeric(stats::residuals(model_obj))) |>
+    arrange(code_muni, year) |>
+    group_by(code_muni) |>
+    mutate(
+      resid_lag1 = if_else(year - lag(year) == 1L, lag(resid_iv), NA_real_),
+      muni_sd    = stats::sd(resid_iv, na.rm = TRUE),
+      resid_std  = if_else(is.finite(muni_sd) & muni_sd > 0, resid_iv / muni_sd, NA_real_)
+    ) |>
+    ungroup()
+
+  m_ar1 <- fixest::feols(resid_iv ~ resid_lag1, data = d_est, cluster = ~ code_muni, notes = FALSE)
+
+  set.seed(seed)
+  years_avail <- sort(unique(d_est$year))
+  moran_yr <- map_dfr(years_avail, function(yr) {
+    d_yr <- d_est |> filter(year == yr, is.finite(resid_std)) |> select(code_muni, resid_std)
+    e_yr <- q_edges_all |> filter(muni_i %in% d_yr$code_muni, muni_j %in% d_yr$code_muni)
+    if (nrow(e_yr) < 10L) {
+      return(tibble(year = yr, n_connected = 0L, moran_i = NA_real_, perm_sd = NA_real_,
+                    perm_q025 = NA_real_, perm_q975 = NA_real_, p_value = NA_real_))
+    }
+    w_yr     <- e_yr |> group_by(muni_i) |> mutate(w_ij = 1.0 / n()) |> ungroup()
+    nodes_yr <- d_yr |> filter(code_muni %in% unique(w_yr$muni_i)) |> mutate(idx = row_number())
+
+    idx_map <- setNames(nodes_yr$idx, nodes_yr$code_muni)
+    i_idx   <- unname(idx_map[w_yr$muni_i])
+    j_idx   <- unname(idx_map[w_yr$muni_j])
+    w_val   <- w_yr$w_ij
+    sum_w   <- sum(w_val)
+
+    calc_i <- function(x_vec) {
+      z <- x_vec - mean(x_vec)
+      den <- sum(z^2)
+      if (den <= 0) return(NA_real_)
+      (length(z) / sum_w) * (sum(w_val * z[i_idx] * z[j_idx]) / den)
+    }
+
+    obs_i  <- calc_i(nodes_yr$resid_std)
+    perm_i <- replicate(n_perm, calc_i(sample(nodes_yr$resid_std)))
+    p_yr   <- (sum(abs(perm_i) >= abs(obs_i), na.rm = TRUE) + 1) / (sum(is.finite(perm_i)) + 1)
+
+    tibble(
+      year        = yr,
+      n_connected = nrow(nodes_yr),
+      moran_i     = obs_i,
+      perm_sd     = stats::sd(perm_i, na.rm = TRUE),
+      perm_q025   = as.numeric(stats::quantile(perm_i, 0.025, na.rm = TRUE)),
+      perm_q975   = as.numeric(stats::quantile(perm_i, 0.975, na.rm = TRUE)),
+      p_value     = p_yr
+    )
+  }) |>
+    filter(is.finite(moran_i)) |>
+    mutate(spec = spec_label, .before = 1)
+
+  list(
+    resid_df = d_est,
+    moran_yr = moran_yr,
+    summary  = tibble(
+      diagnostic = c(
+        paste0("AR(1) Serial Correlation (", spec_label, ")"),
+        paste0("Panel Moran's I Mean (", spec_label, ")")
+      ),
+      statistic  = c(as.numeric(coef(m_ar1)["resid_lag1"]), mean(moran_yr$moran_i)),
+      se_or_sd   = c(as.numeric(fixest::se(m_ar1)["resid_lag1"]), stats::sd(moran_yr$moran_i)),
+      p_or_share = c(
+        fmt_num(as.numeric(fixest::pvalue(m_ar1)["resid_lag1"]), 4),
+        sprintf("%.1f%% of years (p < 0.05)", 100 * mean(moran_yr$p_value < 0.05))
+      ),
+      n_units    = c(scales::comma(stats::nobs(m_ar1)), paste0(nrow(moran_yr), " years"))
+    )
+  )
+}
+
+stopifnot(file.exists(QUEEN_NEIGH_PATH))
+q_raw <- read_csv(QUEEN_NEIGH_PATH, show_col_types = FALSE, guess_max = Inf)
+edge_cols <- names(q_raw)[1:2]
+q_edges_all <- q_raw |>
+  transmute(
+    muni_i = str_pad(as.character(.data[[edge_cols[1]]]), 7, pad = "0"),
+    muni_j = str_pad(as.character(.data[[edge_cols[2]]]), 7, pad = "0")
+  ) |>
+  filter(muni_i != muni_j) |>
+  distinct()
+
+diag_3a <- run_resid_diagnostics(df_s3_full, m_main_2sls,  q_edges_all, "3A: Biome x Year FE")
+diag_3e <- run_resid_diagnostics(df_s3_full, m_state_2sls, q_edges_all, "3E: State x Year FE")
+
+moran_by_year <- bind_rows(diag_3a$moran_yr, diag_3e$moran_yr)
+diag_tbl      <- bind_rows(diag_3a$summary, diag_3e$summary)
+
+write_csv(moran_by_year, file.path(TAB_DIR, "tab_spec3_moran_by_year.csv"))
+write_csv(diag_tbl,      file.path(TAB_DIR, "tab_spec3_residual_diagnostics.csv"))
+
+diag_tex <- knitr::kable(
+  diag_tbl |>
+    transmute(
+      Diagnostic         = clean_tex_desc(diagnostic),
+      Statistic          = fmt_num(statistic, 4),
+      `SE / Annual SD`   = fmt_num(se_or_sd, 4),
+      `$p$ / Share Sig.` = str_replace_all(p_or_share, "%", "\\\\%"),
+      `Obs. / Years`     = n_units
+    ),
+  format   = "latex",
+  booktabs = TRUE,
+  escape   = FALSE,
+  align    = c("l", "r", "r", "r", "r"),
+  caption  = "Specification 3: 2SLS Residual Serial and Year-by-Year Spatial Correlation Diagnostics (Biome $\\times$ Year vs.\\ State $\\times$ Year FE)"
+)
+writeLines(as.character(diag_tex), file.path(TAB_DIR, "tab_spec3_residual_diagnostics.tex"))
+
+cat("=== SPEC 3 RESIDUAL DIAGNOSTICS (3A vs 3E) ===\n")
+print(diag_tbl, width = Inf)
+```
+
+---
+
+## 6. Figures (Specification 3)
+
+#### Figure S3.1 — Pooled 2SLS Estimates Across Specifications (Two Subplots: Full vs. Unchanged 1991–2025)
+
+**Overview:**
+
+1. Split pooled 2SLS estimates into two symmetric 4-row subplots (**Top: Full Sample**, **Bottom: Unchanged 1991–2025**) using the mathematical $\rho$ symbol (`scales::label_parse()`) for consistency with Notebook 4 and `%` units on the x-axis.
+2. Plot 95% municipality-clustered confidence intervals (`geom_errorbar(..., orientation = "y")`); two-way, Driscoll-Kraay, and 100 km Conley spatial HAC standard errors are reported side by side in Table S3.1.
+3. Export `fig_spec3_1_pooled_2sls_comparison.png`, `.pdf`, and standalone `_caption.tex`.
+
+```{r}
+#| label: spec3-fig1-pooled-comparison
+#| fig-width: 9.0
+#| fig-height: 6.0
+
+fig1_labels <- tribble(
+  ~spec_id, ~panel_grp,            ~y_expr,
+  "3A",     "Full Sample",         'paste("Winsorized ", rho, " (Main)")',
+  "3B",     "Full Sample",         'paste("Log(1 + ", rho, ")")',
+  "3D",     "Full Sample",         '"Non-APA Instrument"',
+  "3E",     "Full Sample",         'State %*% paste("Year FE")',
+  "3F",     "Unchanged 1991-2025", 'paste("Winsorized ", rho)',
+  "3G",     "Unchanged 1991-2025", 'paste("Log(1 + ", rho, ")")',
+  "3H",     "Unchanged 1991-2025", '"Non-APA Instrument"',
+  "3I",     "Unchanged 1991-2025", 'State %*% paste("Year FE")'
+)
+
+fig1_df <- spec3_pooled_tbl |>
+  inner_join(fig1_labels, by = "spec_id") |>
+  mutate(
+    panel_grp  = factor(panel_grp, levels = c("Full Sample", "Unchanged 1991-2025")),
+    y_expr     = factor(y_expr, levels = rev(c(
+      'paste("Winsorized ", rho, " (Main)")',
+      'paste("Winsorized ", rho)',
+      'paste("Log(1 + ", rho, ")")',
+      '"Non-APA Instrument"',
+      'State %*% paste("Year FE")'
+    ))),
+    ci_muni_lo = iv_coef - 1.96 * iv_se_muni,
+    ci_muni_hi = iv_coef + 1.96 * iv_se_muni
+  )
+
+fig_s3_1 <- ggplot(fig1_df, aes(y = y_expr, x = iv_coef, color = panel_grp)) +
+  geom_vline(xintercept = 0, color = "#000000", linewidth = 0.55) +
+  geom_errorbar(
+    aes(xmin = ci_muni_lo, xmax = ci_muni_hi),
+    orientation = "y", width = 0.22, linewidth = 0.90
+  ) +
+  geom_point(size = 2.6) +
+  facet_wrap(~ panel_grp, ncol = 1, scales = "free_y") +
+  scale_y_discrete(labels = scales::label_parse()) +
+  scale_x_continuous(labels = function(x) paste0(x, "%")) +
+  scale_color_manual(values = c(
+    "Full Sample"         = PAL[["primary"]],
+    "Unchanged 1991-2025" = PAL[["secondary"]]
+  )) +
+  guides(color = "none") +
+  labs(
+    title = "Specification 3: Pooled 2SLS Estimates Across Robustness Checks",
+    x     = "2SLS Effect on Annual Land Use Conversion (% of Municipal Area)",
+    y     = NULL
+  ) +
+  theme_icmse() +
+  theme(
+    panel.grid.major.y = element_blank(),
+    panel.grid.major.x = element_line(color = "#CBD5E1", linetype = "longdash", linewidth = 0.40),
+    panel.spacing      = unit(1.1, "lines")
+  )
+
+save_fig(fig_s3_1, "fig_spec3_1_pooled_2sls_comparison", width = 9.0, height = 6.0)
+
+write_caption_tex(
+  "fig_spec3_1_pooled_2sls_comparison",
+  paste0(
+    "Points and horizontal bars show 2SLS estimates and 95\\% municipality-clustered confidence intervals for the ",
+    "effect of UC ICMS-E Relative to Pre-Treatment-Predicted Total ICMS ($\\rho_{i,t}^{\\text{share}}$) on annual ",
+    "land use conversion ($\\Delta L_{i,t}$, \\% of municipal area), instrumented by $Z_{i,t}^{\\text{weighted}}$ ",
+    "(or non-APA $Z_{i,t}^{\\text{no-APA}}$) across the six core ICMS-E states (MG, MS, PE, PR, RJ, RS), controlling ",
+    "for lagged unprotected and protected undeveloped land shares. Top panel shows Full Sample specifications (3A, 3B, 3D, 3E); ",
+    "bottom panel shows 1991--2025 border-unchanged companions (3F--3I). Weak-IV 1980--2025 specification 3J ",
+    "($F_{\\text{muni}} = 1.2$) is omitted from the plot to preserve axis readability and reported in Table~S3.1 alongside ",
+    "two-way, Driscoll-Kraay (lag 3), and 100~km Conley spatial HAC standard errors."
+  )
+)
+
+fig_s3_1
+```
+
+#### Figure S3.2 — Pooled 2 $\times$ 2 Heterogeneity Diagnostic (First-Stage $F$ & Reduced-Form Effects)
+
+**Overview:**
+
+1. Present a two-panel heterogeneity diagnostic across the four baseline quadrants (`group4_pooled_icms`):
+   - **Panel A (Top):** Municipality-clustered first-stage $F$-statistics by quadrant (with the $F = 10$ benchmark), showing that strong first-stage identification is concentrated in **High UC / Low Production**.
+   - **Panel B (Bottom):** Reduced-form effects of a **+1 SD within-quadrant shift** in $Z_{i,t}^{\text{weighted}}$ on annual land use conversion (% of municipal area) with 95% municipality-clustered confidence intervals (matching Table S3.3).
+2. Export `fig_spec3_2_quadrant_heterogeneity.png`, `.pdf`, and standalone `_caption.tex`.
+
+```{r}
+#| label: spec3-fig2-quadrant-heterogeneity
+#| fig-width: 9.2
+#| fig-height: 7.2
+
+fig2_df <- spec3_quad_tbl |>
+  mutate(
+    quadrant = factor(quadrant, levels = QUAD_LEVELS),
+    sample   = factor(sample, levels = c("Full Sample", "Unchanged 1991-2025")),
+    rf_sd_lo = rf_sd_est - 1.96 * rf_sd_se,
+    rf_sd_hi = rf_sd_est + 1.96 * rf_sd_se
+  )
+
+pos_dodge <- position_dodge(width = 0.48)
+
+p_quad_f <- ggplot(fig2_df, aes(x = quadrant, y = fs_f_muni, fill = sample)) +
+  geom_col(position = pos_dodge, width = 0.42, color = NA) +
+  geom_hline(yintercept = 10, color = "#595959", linetype = "longdash", linewidth = 0.65) +
+  scale_fill_manual(values = c(
+    "Full Sample"         = PAL[["primary"]],
+    "Unchanged 1991-2025" = PAL[["secondary"]]
+  )) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.08))) +
+  labs(
+    title = "A. First-Stage Instrument Strength by Baseline Quadrant",
+    x     = NULL,
+    y     = "Clustered First-Stage F-Statistic"
+  ) +
+  theme_icmse() +
+  theme(axis.text.x = element_text(size = 9.5))
+
+p_quad_rf <- ggplot(fig2_df, aes(x = quadrant, y = rf_sd_est, color = sample)) +
+  geom_hline(yintercept = 0, color = "#000000", linewidth = 0.55) +
+  geom_errorbar(
+    aes(ymin = rf_sd_lo, ymax = rf_sd_hi),
+    width = 0.16, linewidth = 0.85, position = pos_dodge
+  ) +
+  geom_point(size = 2.7, position = pos_dodge) +
+  scale_color_manual(values = c(
+    "Full Sample"         = PAL[["primary"]],
+    "Unchanged 1991-2025" = PAL[["secondary"]]
+  )) +
+  scale_y_continuous(labels = function(x) sprintf("%.2f%%", x)) +
+  guides(color = "none") +
+  labs(
+    title = "B. Reduced-Form Effect per +1 SD Shift in Instrument by Baseline Quadrant",
+    x     = "Baseline Municipality Quadrant",
+    y     = "Reduced-Form Effect (% of Municipal Area)"
+  ) +
+  theme_icmse() +
+  theme(axis.text.x = element_text(size = 9.5))
+
+fig_s3_2 <- (p_quad_f / p_quad_rf) +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
+
+save_fig(fig_s3_2, "fig_spec3_2_quadrant_heterogeneity", width = 9.2, height = 7.2)
+
+write_caption_tex(
+  "fig_spec3_2_quadrant_heterogeneity",
+  paste0(
+    "Top panel reports municipality-clustered Kleibergen-Paap / Wald first-stage $F$-statistics for winsorized ",
+    "$\\rho_{i,t}^{\\text{share}}$ regressed on $Z_{i,t}^{\\text{weighted}}$ across the four pooled baseline quadrants ",
+    "(dashed line marks $F = 10$). Bottom panel reports reduced-form effects of a one-standard-deviation within-quadrant ",
+    "increase in $Z_{i,t}^{\\text{weighted}}$ on annual land use conversion ($\\Delta L_{i,t}$, \\% of municipal area) ",
+    "with 95\\% municipality-clustered confidence intervals. All regressions include municipality and biome-by-year fixed ",
+    "effects plus lagged unprotected and protected undeveloped land shares."
+  )
+)
+
+fig_s3_2
+```
+
+#### Figure S3.3 — Annual Spatial Autocorrelation of Standardized 2SLS Residuals (Moran's $I$)
+
+**Overview:**
+
+1. Plot annual Queen-contiguity Global Moran's $I$ on within-municipality standardized second-stage 2SLS residuals ($\hat{\varepsilon}_{i,t} / \hat{\sigma}_i$) from 1997 to 2024 comparing `3A: Biome × Year FE` and `3E: State × Year FE` against the 95% permutation null envelope.
+2. Export `fig_spec3_3_moran_by_year.png`, `.pdf`, and standalone `_caption.tex`.
+
+```{r}
+#| label: spec3-fig3-moran-series
+#| fig-width: 9.0
+#| fig-height: 4.9
+
+moran_plot_df <- moran_by_year |>
+  mutate(
+    spec_disp = if_else(spec == "3A: Biome x Year FE", "3A: Biome \u00d7 Year FE", "3E: State \u00d7 Year FE"),
+    spec_disp = factor(spec_disp, levels = c("3A: Biome \u00d7 Year FE", "3E: State \u00d7 Year FE")),
+    sig_lbl   = factor(if_else(p_value < 0.05, "p < 0.05", "p \u2265 0.05"), levels = c("p < 0.05", "p \u2265 0.05"))
+  )
+
+env_df <- moran_plot_df |> filter(spec == "3A: Biome x Year FE")
+
+fig_s3_3 <- ggplot(moran_plot_df, aes(x = year, y = moran_i, color = spec_disp)) +
+  geom_ribbon(
+    data = env_df,
+    aes(x = year, ymin = perm_q025, ymax = perm_q975),
+    fill = "#CBD5E1", alpha = 0.45, inherit.aes = FALSE
+  ) +
+  geom_hline(yintercept = 0, color = "#000000", linewidth = 0.55) +
+  geom_line(linewidth = 0.85) +
+  geom_point(aes(shape = sig_lbl), size = 2.4, fill = "white", stroke = 0.9) +
+  scale_color_manual(values = c(
+    "3A: Biome \u00d7 Year FE" = PAL[["primary"]],
+    "3E: State \u00d7 Year FE" = PAL[["secondary"]]
+  )) +
+  scale_shape_manual(values = c("p < 0.05" = 16, "p \u2265 0.05" = 21)) +
+  scale_x_continuous(breaks = seq(1998, 2024, by = 4L)) +
+  labs(
+    title = "Specification 3: Annual Spatial Autocorrelation of Standardized 2SLS Residuals",
+    x     = "Year",
+    y     = "Global Moran's I (Queen Contiguity)"
+  ) +
+  theme_icmse() +
+  theme(legend.box = "horizontal")
+
+save_fig(fig_s3_3, "fig_spec3_3_moran_by_year", width = 9.0, height = 4.9)
+
+write_caption_tex(
+  "fig_spec3_3_moran_by_year",
+  paste0(
+    "Lines plot annual Queen-contiguity Global Moran's $I$ computed on within-municipality standardized second-stage ",
+    "2SLS residuals ($\\hat{\\varepsilon}_{i,t} / \\hat{\\sigma}_i$) from 1997 to 2024 under Biome $\\times$ Year FE ",
+    "(3A, dark green; mean $I = ", fmt_num(mean(diag_3a$moran_yr$moran_i), 3), "$, ",
+    sprintf("%.1f\\%%", 100 * mean(diag_3a$moran_yr$p_value < 0.05)), " of years $p < 0.05$) and State $\\times$ Year FE ",
+    "(3E, burnt orange; mean $I = ", fmt_num(mean(diag_3e$moran_yr$moran_i), 3), "$, ",
+    sprintf("%.1f\\%%", 100 * mean(diag_3e$moran_yr$p_value < 0.05)), " of years $p < 0.05$). ",
+    "Shaded grey band marks the 95\\% permutation null envelope (999 random permutations per year); filled circles ",
+    "denote two-sided permutation $p < 0.05$."
+  )
+)
+
+fig_s3_3
+```
+
+#### Figure S3.4 — Standardized 2SLS Residuals (2022)
+
+**Overview:**
+
+1. Map within-municipality standardized second-stage 2SLS residuals ($\hat{\varepsilon}_{i,t} / \hat{\sigma}_i$, Specification 3A) for representative year `2022`, zoomed to the six-state core region (`xlim = c(-59.5, -34.0)`, `ylim = c(-34.2, -6.5)`) with surrounding Brazilian states in light grey (`#E2E8F0`) and soft out-of-sample municipal borders (`#CBD5E1`).
+2. Draw crisp thin black outlines (`#111111`) on the in-sample municipalities, bold black state borders (`#000000`), and set `plot.title.position = "plot"` with a concise title so nothing clips at the right margin.
+3. Export `fig_spec3_4_residual_choropleth.png`, `.pdf`, and standalone `_caption.tex`.
+
+```{r}
+#| label: spec3-fig4-residual-map
+#| fig-width: 7.8
+#| fig-height: 7.4
+#| message: false
+#| warning: false
+
+MAP_YEAR <- 2022L
+
+if (file.exists(MUNI_GPKG_PATH) && requireNamespace("sf", quietly = TRUE)) {
+  old_s2 <- sf::sf_use_s2(FALSE)
+  muni_sf <- sf::st_read(MUNI_GPKG_PATH, quiet = TRUE) |>
+    mutate(code_muni = str_pad(as.character(code_muni), 7, pad = "0")) |>
+    sf::st_simplify(dTolerance = 0.008, preserveTopology = TRUE)
+  sf::sf_use_s2(old_s2)
+
+  resid_yr_df <- diag_3a$resid_df |>
+    filter(year == MAP_YEAR) |>
+    select(code_muni, resid_std)
+
+  muni_map_sf <- muni_sf |>
+    left_join(resid_yr_df, by = "code_muni")
+
+  muni_bg_sf <- filter(muni_map_sf, is.na(resid_std))
+  muni_fg_sf <- filter(muni_map_sf, !is.na(resid_std))
+
+  fig_s3_4 <- ggplot() +
+    geom_sf(data = muni_bg_sf, fill = "#E2E8F0", color = "#CBD5E1", linewidth = 0.05) +
+    geom_sf(data = muni_fg_sf, aes(fill = resid_std), color = "#111111", linewidth = 0.08)
+
+  if (file.exists(STATES_GPKG_PATH)) {
+    states_sf <- sf::st_read(STATES_GPKG_PATH, quiet = TRUE) |>
+      select(-any_of("year"))
+    fig_s3_4 <- fig_s3_4 +
+      geom_sf(data = states_sf, fill = NA, color = "#000000", linewidth = 0.30)
+  }
+
+  fig_s3_4 <- fig_s3_4 +
+    scale_fill_gradient2(
+      name     = expression("Standardized 2SLS Residual (" * hat(epsilon)[it] / hat(sigma)[i] * ")"),
+      low      = PAL[["primary"]],
+      mid      = "#FFFFFF",
+      high     = PAL[["secondary"]],
+      midpoint = 0,
+      limits   = c(-2.5, 2.5),
+      oob      = scales::squish
+    ) +
+    coord_sf(xlim = c(-59.5, -34.0), ylim = c(-34.2, -6.5), expand = FALSE, datum = NA) +
+    guides(
+      fill = guide_colorbar(
+        title.position = "top",
+        title.hjust    = 0.5,
+        barwidth       = unit(7.5, "cm"),
+        barheight      = unit(0.42, "cm")
+      )
+    ) +
+    labs(
+      title    = paste0("Specification 3: Standardized 2SLS Residuals (", MAP_YEAR, ")"),
+      subtitle = NULL,
+      caption  = NULL
+    ) +
+    theme_icmse() +
+    theme(
+      plot.title.position = "plot",
+      axis.text           = element_blank(),
+      axis.title          = element_blank(),
+      axis.line           = element_blank(),
+      axis.ticks          = element_blank(),
+      panel.grid.major    = element_blank(),
+      legend.title        = element_text(size = 9.5, color = "#111827", margin = margin(b = 4))
+    )
+
+  save_fig(fig_s3_4, "fig_spec3_4_residual_choropleth", width = 7.8, height = 7.4)
+
+  yr_moran <- diag_3a$moran_yr |> filter(year == MAP_YEAR)
+  write_caption_tex(
+    "fig_spec3_4_residual_choropleth",
+    paste0(
+      "Spatial distribution of within-municipality standardized second-stage 2SLS residuals ",
+      "($\\hat{\\varepsilon}_{i,t} / \\hat{\\sigma}_i$, Specification 3A, winsorized at $\\pm 2.5$ SD for visual ",
+      "contrast) in ", MAP_YEAR, " across the ", scales::comma(nrow(resid_yr_df)), " municipalities in the ",
+      "six-state baseline-UC 2SLS sample (Queen-contiguity Moran's $I = ", fmt_num(yr_moran$moran_i, 3), "$, ",
+      "permutation $p = ", fmt_num(yr_moran$p_value, 3), "$), zoomed to the six-state study region. ",
+      "Light grey polygons denote municipalities outside the Specification 3 sample; thin black lines outline ",
+      "in-sample municipalities and bold black lines mark state borders (IBGE via \\texttt{geobr} ",
+      "\\citep{pereira_geobr_2024})."
+    )
+  )
+
+  fig_s3_4
+}
+```
+
+---
+
+## 7. Export Manifest Verification
+
+**Overview:**
+
+1. Verify that all Specification 3 tables (`.csv` and `.tex`) and figures (`.png`, `.pdf`, and `*_caption.tex`) were written to `output/tables/` and `output/figures/`.
+
+```{r}
+#| label: spec3-manifest
+
+expected_files <- c(
+  file.path(TAB_DIR, "tab_spec3_pooled_2sls.csv"),
+  file.path(TAB_DIR, "tab_spec3_pooled_2sls.tex"),
+  file.path(TAB_DIR, "tab_spec3_first_stage_f.csv"),
+  file.path(TAB_DIR, "tab_spec3_first_stage_f.tex"),
+  file.path(TAB_DIR, "tab_spec3_quadrant_2sls.csv"),
+  file.path(TAB_DIR, "tab_spec3_quadrant_2sls.tex"),
+  file.path(TAB_DIR, "tab_spec3_moran_by_year.csv"),
+  file.path(TAB_DIR, "tab_spec3_residual_diagnostics.csv"),
+  file.path(TAB_DIR, "tab_spec3_residual_diagnostics.tex"),
+  file.path(FIG_DIR, "fig_spec3_1_pooled_2sls_comparison.png"),
+  file.path(FIG_DIR, "fig_spec3_1_pooled_2sls_comparison.pdf"),
+  file.path(FIG_DIR, "fig_spec3_1_pooled_2sls_comparison_caption.tex"),
+  file.path(FIG_DIR, "fig_spec3_2_quadrant_heterogeneity.png"),
+  file.path(FIG_DIR, "fig_spec3_2_quadrant_heterogeneity.pdf"),
+  file.path(FIG_DIR, "fig_spec3_2_quadrant_heterogeneity_caption.tex"),
+  file.path(FIG_DIR, "fig_spec3_3_moran_by_year.png"),
+  file.path(FIG_DIR, "fig_spec3_3_moran_by_year.pdf"),
+  file.path(FIG_DIR, "fig_spec3_3_moran_by_year_caption.tex"),
+  file.path(FIG_DIR, "fig_spec3_4_residual_choropleth.png"),
+  file.path(FIG_DIR, "fig_spec3_4_residual_choropleth.pdf"),
+  file.path(FIG_DIR, "fig_spec3_4_residual_choropleth_caption.tex")
+)
+
+manifest <- tibble(
+  file   = expected_files,
+  exists = file.exists(expected_files),
+  kb     = round(file.info(expected_files)$size / 1024, 1)
+)
+
+print(manifest, n = Inf)
+stopifnot(all(manifest$exists))
+cat("\nAll Specification 3 outputs verified successfully.\n")
+```

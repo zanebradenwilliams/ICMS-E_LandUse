@@ -3,6 +3,18 @@ name = "526proj"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
+    "basedosdados>=2.0.3",
+    "beautifulsoup4>=4.15.0",
+    "earthengine-api>=1.7.57",
+    "gdown>=7.0.0",
+    "geopandas>=1.2.1",
+    "google-cloud-bigquery>=3.47.2",
     "numpy>=2.5.3",
+    "openpyxl>=3.1.5",
     "pandas>=3.0.6",
+    "pdfplumber>=0.11.11",
+    "pyarrow>=26.0.1",
+    "pydata-google-auth>=1.10.0",
+    "requests>=2.34.2",
+    "xlrd>=2.0.2",
 ]

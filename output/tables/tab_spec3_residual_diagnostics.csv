@@ -1,0 +1,5 @@
+diagnostic,statistic,se_or_sd,p_or_share,n_units
+AR(1) Serial Correlation (3A: Biome x Year FE),0.47652833610848555,0.04460915416253564,0.0000,"4,744"
+Panel Moran's I Mean (3A: Biome x Year FE),0.3169336372973303,0.12103340694499654,67.9% of years (p < 0.05),28 years
+AR(1) Serial Correlation (3E: State x Year FE),0.45047700817430714,0.04281203875625476,0.0000,"4,744"
+Panel Moran's I Mean (3E: State x Year FE),0.3414946937309062,0.1274102505324139,71.4% of years (p < 0.05),28 years

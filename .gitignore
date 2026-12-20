@@ -6,3 +6,11 @@
 __pycache__/
 *.py[oc]
 .venv/
+data/
+DRAFT_1_stateDataCleaning.qmd
+DRAFT_2_otherDataCleaning.qmd
+DRAFT_3_dataHarmonization.qmd
+DRAFT_4_summaryStatistics.qmd
+DRAFT_5_model1.qmd
+DRAFT_6_model2.qmd
+DRAFT_7_model3.qmd

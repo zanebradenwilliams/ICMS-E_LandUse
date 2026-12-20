@@ -1,0 +1,886 @@
+---
+title: "5. Model Specification 1: Callaway & Sant'Anna DiD (No Initial UCs)"
+author: "Zane Williams"
+format: html
+execute:
+  eval: false
+---
+
+# 5. Model Specification 1: Callaway & Sant'Anna Staggered DiD (No Initial UCs)
+
+This Quarto document estimates the Callaway and Sant'Anna (2021) staggered difference-in-differences specification for municipalities that previously had no Conservation Units (UCs) across the 15-state MapBiomas Collection 11 study sample (6 core treated states: `PR, MG, RS, PE, MS, RJ`; Ceará placebo: `CE`; 8 non-Amazon never-treated control states: `AL, BA, ES, MA, PB, RN, SC, SE`). The treatment indicator $D_{i,t}$ is ICMS-E policy adoption (`g_i = enact_year` for treated states; `g_i = 0` for never-treated controls), and the dependent variable is annual gross land use conversion $\Delta L_{i,t}$ expressed in percentage points of municipal area (`100 * delta_l_share`). The notebook estimates:
+
+1. **Sample 1A (Main, Full Sample):** 6 core treated states vs. 8 non-Amazon never-treated controls without initial UCs (`data/analysis/spec1_did_no_uc_main_6states.csv`).
+2. **Sample 1B (Border-Stability Companion):** Municipalities with unchanged borders across 1980–2025 (`data/analysis/spec1_did_no_uc_main_6states_unchanged.csv`).
+3. **Sample 1C (Never-Had-UC Control Sensitivity):** 6 core treated states vs. never-treated controls that never had a UC in any year (`ctrl_never_had_uc == 1L`).
+4. **Samples 1D & 1E (Ceará Placebo, Full & Unchanged 1980–2025):** Ceará (`CE`, `enact_year = 2008`, baseline `2006`, zero UC weight) vs. the 8 never-treated zero-UC controls (`spec1_did_no_uc_placebo_ce.csv` and `spec1_did_no_uc_placebo_ce_unchanged.csv`).
+5. **Sample 1F (Leave-Paraná-Out Sensitivity):** 5 remaining core treated states (`MG, RS, PE, MS, RJ`) vs. the 8 never-treated controls.
+6. **Descriptive UC Adoption, Pre-Trend Diagnostics & Exports:** 1991 zero-UC cohort adoption trajectories, dynamic event-study estimates, cohort-level ATT tables, `booktabs` LaTeX tables, and palette-matched `.png`/`.pdf` figures with standalone `_caption.tex` source notes exported to `output/`.
+
+**Reproducibility note:** Run this notebook after `3_final_data_harmonization.qmd` has exported all 18 harmonized panels to `data/analysis/`.
+
+## Libraries, Palette & Configuration
+
+**Overview:**
+
+1. Load R packages for data manipulation (`tidyverse`), staggered DiD (`did`), geospatial mapping (`sf`, `geobr`), formatted tables (`gt`, `knitr`), and plotting (`ggplot2`, `scales`).
+2. Configure paths (`data/analysis/`, `data/clean/`, `output/figures/`, `output/tables/`), Windows-safe bootstrap settings, the `save_fig()` dual-format exporter, and the project color palette (`#1A3E28`, `#0C1E14`, `#508858`, `#C95C1D`, `#6D300D`, `#FFB48B`).
+
+```{r}
+#| label: spec1-setup
+
+library(tidyverse)
+library(did)
+library(sf)
+library(geobr)
+library(gt)
+library(knitr)
+library(scales)
+
+# Directory and input paths
+ANALYSIS_DIR       <- "data/analysis"
+CLEAN_DIR          <- "data/clean"
+STATE_CLASS_PATH   <- file.path(ANALYSIS_DIR, "state_institutional_classification.csv")
+MASTER_PANEL_PATH  <- file.path(ANALYSIS_DIR, "master_muni_year_panel_1986_2024.csv")
+SPEC1_MAIN_PATH    <- file.path(ANALYSIS_DIR, "spec1_did_no_uc_main_6states.csv")
+SPEC1_UNCH_PATH    <- file.path(ANALYSIS_DIR, "spec1_did_no_uc_main_6states_unchanged.csv")
+SPEC1_CE_PATH      <- file.path(ANALYSIS_DIR, "spec1_did_no_uc_placebo_ce.csv")
+SPEC1_CE_UNCH_PATH <- file.path(ANALYSIS_DIR, "spec1_did_no_uc_placebo_ce_unchanged.csv")
+MUNI_GPKG_PATH     <- file.path(CLEAN_DIR, "br_municipalities_2025_epsg4326.gpkg")
+STATES_GPKG_PATH   <- file.path("data/raw/geospatial", "br_states_2020_simplified.gpkg")
+
+FIG_DIR <- "output/figures"
+TAB_DIR <- "output/tables"
+dir.create(FIG_DIR, recursive = TRUE, showWarnings = FALSE)
+dir.create(TAB_DIR, recursive = TRUE, showWarnings = FALSE)
+
+# Estimation settings (Windows-safe parallelization for did::att_gt)
+SEED         <- 20260401L
+BITERS_MAIN  <- 1000L
+EVENT_MIN    <- -6L
+EVENT_MAX    <- 12L
+YEAR_MIN     <- 1986L
+YEAR_MAX     <- 2024L
+N_CORES      <- if (.Platform$OS.type == "windows") 1L else max(1L, parallel::detectCores() - 1L)
+USE_PARALLEL <- N_CORES > 1L
+
+# Project color palette (primary greens = ICMS-E; secondary oranges = No ICMS-E)
+PAL <- list(
+  primary         = "#1A3E28",
+  primary_dark    = "#0C1E14",
+  primary_light   = "#508858",
+  secondary       = "#C95C1D",
+  secondary_dark  = "#6D300D",
+  secondary_light = "#FFB48B",
+  neutral_grid    = "#CBD5E1",
+  neutral_line    = "#595959",
+  neutral_text    = "#222624"
+)
+
+theme_icmse <- function(base_size = 11) {
+  ggplot2::theme_minimal(base_size = base_size) +
+    ggplot2::theme(
+      plot.title           = ggplot2::element_text(face = "bold", color = PAL$primary_dark, size = base_size + 1.5, margin = ggplot2::margin(b = 6)),
+      plot.subtitle        = ggplot2::element_blank(),
+      plot.caption         = ggplot2::element_blank(),
+      axis.title           = ggplot2::element_text(face = "bold", color = PAL$primary_dark, size = base_size - 0.5),
+      axis.text            = ggplot2::element_text(color = "#000000"),
+      axis.line            = ggplot2::element_line(color = "#000000", linewidth = 0.55),
+      axis.ticks           = ggplot2::element_line(color = "#000000", linewidth = 0.45),
+      axis.ticks.length    = grid::unit(0.14, "cm"),
+      panel.grid.major.y   = ggplot2::element_line(color = PAL$neutral_grid, linetype = "longdash", linewidth = 0.40),
+      panel.grid.major.x   = ggplot2::element_blank(),
+      panel.grid.minor     = ggplot2::element_blank(),
+      strip.background     = ggplot2::element_blank(),
+      strip.text           = ggplot2::element_text(face = "bold", color = "#000000", size = base_size - 0.5),
+      legend.position      = "bottom",
+      legend.box           = "horizontal",
+      legend.justification = "center",
+      legend.box.just      = "center",
+      legend.title         = ggplot2::element_blank(),
+      legend.key           = ggplot2::element_rect(fill = "transparent", color = NA),
+      plot.background      = ggplot2::element_rect(fill = "white", color = NA),
+      panel.background     = ggplot2::element_rect(fill = "white", color = NA)
+    )
+}
+
+save_fig <- function(plot_obj, stem, width = 9.0, height = 5.5, dpi = 300) {
+  ggplot2::ggsave(file.path(FIG_DIR, paste0(stem, ".png")), plot_obj, width = width, height = height, dpi = dpi, bg = "white")
+  ggplot2::ggsave(file.path(FIG_DIR, paste0(stem, ".pdf")), plot_obj, width = width, height = height, device = grDevices::cairo_pdf, bg = "white")
+}
+```
+
+---
+
+## Data Loading & Sample Construction
+
+**Overview:**
+
+1. Load `state_institutional_classification.csv` and all four finalized Specification 1 panels from `data/analysis/` with `guess_max = Inf`.
+2. Standardize 7-digit character `code_muni`, integer `id_muni`, treatment cohort `g_i` (`enact_year` for treated states; `0L` for never-treated controls), and percentage-point conversion outcome `delta_l_pct = 100 * delta_l_share`.
+3. Construct the strict `ctrl_never_had_uc == 1L` control sensitivity sample and the leave-Paraná-out (`uf != "PR"`) sensitivity sample, and export a sample composition audit.
+
+```{r}
+#| label: spec1-load-samples
+
+stopifnot(file.exists(STATE_CLASS_PATH))
+state_class <- readr::read_csv(STATE_CLASS_PATH, show_col_types = FALSE, guess_max = Inf) |>
+  dplyr::mutate(
+    uf_code    = stringr::str_pad(as.character(uf_code), 2, pad = "0"),
+    uf         = as.character(uf),
+    enact_year = as.integer(dplyr::coalesce(enact_year, 0L))
+  )
+
+prep_did_panel <- function(path) {
+  stopifnot(file.exists(path))
+  df <- readr::read_csv(path, show_col_types = FALSE, guess_max = Inf) |>
+    dplyr::mutate(
+      code_muni   = stringr::str_pad(as.character(code_muni), 7, pad = "0"),
+      id_muni     = as.integer(code_muni),
+      uf          = as.character(uf),
+      year        = as.integer(year),
+      enact_year  = as.integer(dplyr::coalesce(enact_year, 0L)),
+      delta_l_pct = 100.0 * as.numeric(delta_l_share)
+    ) |>
+    dplyr::filter(year >= YEAR_MIN, year <= YEAR_MAX)
+
+  if ("g_i" %in% names(df)) {
+    df <- df |> dplyr::mutate(g_i = as.integer(dplyr::coalesce(g_i, 0L)))
+  } else if ("is_never_treated_control" %in% names(df)) {
+    df <- df |> dplyr::mutate(g_i = dplyr::if_else(is_never_treated_control == 1L, 0L, enact_year))
+  } else {
+    df <- df |> dplyr::mutate(g_i = dplyr::if_else(enact_year > 0L, enact_year, 0L))
+  }
+
+  df |>
+    dplyr::mutate(D_it = as.integer(g_i > 0L & year >= g_i)) |>
+    dplyr::arrange(id_muni, year)
+}
+
+df_spec1_main    <- prep_did_panel(SPEC1_MAIN_PATH)
+df_spec1_unch    <- prep_did_panel(SPEC1_UNCH_PATH)
+df_spec1_ce      <- prep_did_panel(SPEC1_CE_PATH)
+df_spec1_ce_unch <- prep_did_panel(SPEC1_CE_UNCH_PATH)
+df_spec1_nopr    <- df_spec1_main |> dplyr::filter(uf != "PR")
+
+# Strict never-had-UC control sensitivity sample (treated units + controls with has_uc_ever == 0)
+df_spec1_never_uc <- if ("ctrl_never_had_uc" %in% names(df_spec1_main)) {
+  df_spec1_main |> dplyr::filter(g_i > 0L | ctrl_never_had_uc == 1L)
+} else {
+  NULL
+}
+
+sample_audit <- dplyr::bind_rows(
+  df_spec1_main    |> dplyr::distinct(code_muni, uf, g_i) |> dplyr::mutate(sample = "1A: 6 Core States (Full)"),
+  df_spec1_unch    |> dplyr::distinct(code_muni, uf, g_i) |> dplyr::mutate(sample = "1B: 6 Core States (Unchanged 1980-2025)"),
+  if (!is.null(df_spec1_never_uc)) df_spec1_never_uc |> dplyr::distinct(code_muni, uf, g_i) |> dplyr::mutate(sample = "1C: Never-Had-UC Controls"),
+  df_spec1_ce      |> dplyr::distinct(code_muni, uf, g_i) |> dplyr::mutate(sample = "1D: Ceará Placebo (Full)"),
+  df_spec1_ce_unch |> dplyr::distinct(code_muni, uf, g_i) |> dplyr::mutate(sample = "1E: Ceará Placebo (Unchanged 1980-2025)"),
+  df_spec1_nopr    |> dplyr::distinct(code_muni, uf, g_i) |> dplyr::mutate(sample = "1F: Excl. Paraná (5 Core States)")
+) |>
+  dplyr::group_by(sample) |>
+  dplyr::summarise(
+    total_munis   = dplyr::n(),
+    treated_munis = sum(g_i > 0L),
+    control_munis = sum(g_i == 0L),
+    n_cohorts     = dplyr::n_distinct(g_i[g_i > 0L]),
+    .groups       = "drop"
+  )
+
+print(sample_audit)
+readr::write_csv(sample_audit, file.path(TAB_DIR, "spec1_sample_audit.csv"))
+```
+
+---
+
+## Extensive-Margin UC Adoption Over Time (1991 Zero-UC Cohort)
+
+**Overview:**
+
+1. Load the six core ICMS-E states (`has_raw_icms_e_data == 1L`) and eight non-Amazon never-treated control states (`is_never_treated_control == 1L`) from `data/analysis/master_muni_year_panel_1986_2024.csv`, restricting symmetrically to municipalities with zero Conservation Units (`uc_all_area_km2 == 0`) in 1991.
+2. Track the annual percentage of that 1991 zero-UC cohort holding at least one Conservation Unit (`uc_all_area_km2 > 0`) from 1991 through 2024 separately for ICMS-E and never-treated states, with 95% confidence bands.
+3. Export the underlying table (`output/tables/spec1_uc_adoption_1991_cohort.csv`) and figure (`output/figures/fig_spec1_0_uc_adoption_trends.*` plus `_caption.tex`).
+
+```{r}
+#| label: spec1-uc-adoption-trends
+#| fig-width: 8.5
+#| fig-height: 5.1
+
+stopifnot(file.exists(MASTER_PANEL_PATH))
+BASE_YEAR_UC <- 1991L
+
+# 1. Read only the 6 columns needed from the 15-state master panel
+uc_core_panel <- readr::read_csv(
+  MASTER_PANEL_PATH,
+  col_select = c(year, code_muni, uf, has_raw_icms_e_data, is_never_treated_control, uc_all_area_km2),
+  show_col_types = FALSE
+) |>
+  dplyr::filter(has_raw_icms_e_data == 1L | is_never_treated_control == 1L) |>
+  dplyr::mutate(
+    code_muni       = stringr::str_pad(as.character(code_muni), 7, pad = "0"),
+    year            = as.integer(year),
+    uc_all_area_km2 = dplyr::coalesce(as.numeric(uc_all_area_km2), 0.0),
+    arm             = dplyr::if_else(has_raw_icms_e_data == 1L, "Treated", "Control")
+  )
+
+# 2. Fix the symmetric cohort of municipalities with zero UCs in 1991
+zero_uc_1991 <- uc_core_panel |>
+  dplyr::filter(year == BASE_YEAR_UC, uc_all_area_km2 <= 0.0) |>
+  dplyr::distinct(code_muni, arm)
+
+# 3. Compute annual share (%) of the 1991 zero-UC cohort holding >= 1 UC (1991-2024)
+uc_adopt_df <- uc_core_panel |>
+  dplyr::filter(year >= BASE_YEAR_UC, year <= YEAR_MAX) |>
+  dplyr::inner_join(zero_uc_1991, by = c("code_muni", "arm")) |>
+  dplyr::mutate(has_uc = as.numeric(uc_all_area_km2 > 0.0)) |>
+  dplyr::group_by(year, arm) |>
+  dplyr::summarise(
+    n_munis   = dplyr::n(),
+    n_with_uc = sum(has_uc),
+    pct_uc    = 100.0 * mean(has_uc),
+    se_pct    = dplyr::if_else(n_munis > 1L, 100.0 * stats::sd(has_uc) / sqrt(n_munis), 0.0),
+    ci_lo     = pmax(0.0, pct_uc - 1.96 * se_pct),
+    ci_hi     = pmin(100.0, pct_uc + 1.96 * se_pct),
+    .groups   = "drop"
+  ) |>
+  dplyr::mutate(
+    line_key = dplyr::if_else(arm == "Treated", "ICMS-E (studied)", "No ICMS-E (studied)"),
+    ci_key   = dplyr::if_else(arm == "Treated", "ICMS-E 95% CI", "No ICMS-E 95% CI")
+  )
+
+readr::write_csv(
+  uc_adopt_df |> dplyr::select(year, arm, n_munis, n_with_uc, pct_uc, se_pct, ci_lo, ci_hi),
+  file.path(TAB_DIR, "spec1_uc_adoption_1991_cohort.csv")
+)
+
+# 4. State adoption vertical lines (matching Notebook 4 Figure 2)
+adopt_lines <- state_class |>
+  dplyr::filter(has_raw_icms_e_data == 1L) |>
+  dplyr::select(uf, enact_year) |>
+  dplyr::arrange(enact_year) |>
+  dplyr::mutate(
+    x_lbl     = enact_year + 0.14,
+    vline_key = "State ICMS-E adoption year"
+  )
+
+leg_order <- c(
+  "ICMS-E (studied)",
+  "ICMS-E 95% CI",
+  "No ICMS-E (studied)",
+  "No ICMS-E 95% CI"
+)
+
+y_max_val   <- max(uc_adopt_df$ci_hi, na.rm = TRUE)
+y_step      <- dplyr::case_when(y_max_val <= 25 ~ 5, y_max_val <= 60 ~ 10, TRUE ~ 20)
+y_max_break <- max(y_step * 2, ceiling(y_max_val / y_step) * y_step)
+y_lim_top   <- min(105, y_max_break + 0.35 * y_step)
+y_lbl_pos   <- y_max_break + 0.12 * y_step
+
+p_uc_adopt <- ggplot2::ggplot(uc_adopt_df, ggplot2::aes(x = year)) +
+  ggplot2::geom_vline(
+    data = adopt_lines,
+    ggplot2::aes(xintercept = enact_year, linetype = vline_key),
+    color = PAL$neutral_line, linewidth = 0.45,
+    inherit.aes = FALSE
+  ) +
+  ggplot2::geom_ribbon(
+    ggplot2::aes(ymin = ci_lo, ymax = ci_hi, fill = ci_key, group = arm),
+    alpha = 0.30, color = NA
+  ) +
+  ggplot2::geom_line(
+    ggplot2::aes(y = pct_uc, color = line_key, group = arm),
+    linewidth = 1.05
+  ) +
+  ggplot2::geom_point(
+    ggplot2::aes(y = pct_uc, color = line_key, group = arm),
+    size = 1.8
+  ) +
+  ggplot2::geom_text(
+    data = adopt_lines,
+    ggplot2::aes(x = x_lbl, y = y_lbl_pos, label = uf),
+    angle = 45, hjust = 0, vjust = 1,
+    color = "#404040", size = 2.3, fontface = "bold",
+    inherit.aes = FALSE
+  ) +
+  ggplot2::scale_color_manual(
+    name     = NULL,
+    limits   = leg_order,
+    breaks   = leg_order,
+    drop     = FALSE,
+    na.value = "transparent",
+    values   = c(
+      "ICMS-E (studied)"    = PAL$primary,
+      "ICMS-E 95% CI"       = "transparent",
+      "No ICMS-E (studied)" = PAL$secondary,
+      "No ICMS-E 95% CI"    = "transparent"
+    )
+  ) +
+  ggplot2::scale_fill_manual(
+    name     = NULL,
+    limits   = leg_order,
+    breaks   = leg_order,
+    drop     = FALSE,
+    na.value = "transparent",
+    values   = c(
+      "ICMS-E (studied)"    = "transparent",
+      "ICMS-E 95% CI"       = PAL$primary_light,
+      "No ICMS-E (studied)" = "transparent",
+      "No ICMS-E 95% CI"    = PAL$secondary_light
+    )
+  ) +
+  ggplot2::scale_linetype_manual(
+    name   = NULL,
+    values = c("State ICMS-E adoption year" = "solid")
+  ) +
+  ggplot2::scale_x_continuous(
+    breaks = seq(1995, 2020, by = 5),
+    expand = ggplot2::expansion(mult = c(0.02, 0.02))
+  ) +
+  ggplot2::scale_y_continuous(
+    breaks = seq(0, y_max_break, by = y_step),
+    limits = c(0, y_lim_top),
+    expand = ggplot2::expansion(mult = c(0, 0.02)),
+    labels = function(x) sprintf("%.0f%%", x)
+  ) +
+  ggplot2::guides(
+    color    = ggplot2::guide_legend(nrow = 2, byrow = FALSE, order = 1),
+    fill     = ggplot2::guide_legend(nrow = 2, byrow = FALSE, order = 1),
+    linetype = ggplot2::guide_legend(ncol = 1, order = 2)
+  ) +
+  ggplot2::labs(
+    title    = "Share of 1991 Zero-UC Municipalities Adopting Conservation Units (1991–2024)",
+    subtitle = NULL,
+    x        = "Year",
+    y        = "Municipalities with Conservation Units (%)",
+    caption  = NULL
+  ) +
+  theme_icmse() +
+  ggplot2::theme(
+    legend.position      = "bottom",
+    legend.box           = "horizontal",
+    legend.justification = "center",
+    legend.box.just      = "center",
+    legend.margin        = ggplot2::margin(0, 0, 0, 0),
+    legend.spacing.x     = grid::unit(20, "pt"),
+    legend.key.spacing.x = grid::unit(20, "pt"),
+    legend.key.spacing.y = grid::unit(4, "pt"),
+    legend.key.height    = grid::unit(0.45, "cm"),
+    legend.key.width     = grid::unit(0.65, "cm"),
+    legend.key           = ggplot2::element_rect(fill = "transparent", color = NA)
+  )
+
+save_fig(p_uc_adopt, "fig_spec1_0_uc_adoption_trends", width = 8.5, height = 5.1)
+
+n_tr_1991 <- scales::comma(sum(zero_uc_1991$arm == "Treated"))
+n_ct_1991 <- scales::comma(sum(zero_uc_1991$arm == "Control"))
+
+writeLines(
+  c(
+    "\\par\\vspace{0.35em}",
+    "\\begin{minipage}{\\linewidth}",
+    "\\footnotesize",
+    paste0(
+      "\\textit{Notes:} Lines plot the annual percentage of municipalities with at least one Conservation Unit ",
+      "(UC) from 1991 to 2024 among municipalities that held zero UCs in 1991 across the six studied ICMS-E ",
+      "states (", n_tr_1991, " municipalities) and eight never-treated non-Amazon control states (",
+      n_ct_1991, " municipalities), with shaded bands denoting 95\\% confidence intervals. Solid grey vertical ",
+      "lines mark legal ICMS-E adoption years: Paran\\'{a} (PR, 1992), Minas Gerais (MG, 1997), Rio Grande do Sul ",
+      "(RS, 1998), Pernambuco (PE, 2001), Mato Grosso do Sul (MS, 2002), and Rio de Janeiro (RJ, 2009). ",
+      "Conservation Unit boundaries and creation years come from MMA CNUC (March 2025) intersected with IBGE ",
+      "(2025) municipal boundaries via \\texttt{geobr} \\citep{pereira_geobr_2024}."
+    ),
+    "\\end{minipage}"
+  ),
+  file.path(FIG_DIR, "fig_spec1_0_uc_adoption_trends_caption.tex")
+)
+
+print(p_uc_adopt)
+```
+
+---
+
+## Callaway & Sant'Anna Estimation, Pre-Trends & Ceará Placebo
+
+**Overview:**
+
+1. Estimate unconditional Callaway and Sant'Anna (2021) group-time ATTs (`did::att_gt()`, `xformla = ~ 1`, `base_period = "universal"`, `control_group = "nevertreated"`, `est_method = "dr"`) with 1,000 municipality-clustered multiplier bootstrap draws and simultaneous uniform confidence bands.
+2. Compute simple, group-specific, calendar-time, and dynamic event-study aggregations (`did::aggte()`) along with joint pre-trend Wald test statistics for Samples 1A–1F.
+3. Export CSVs and `booktabs` LaTeX tables for both the main ATT summary (`output/tables/spec1_att_summary.tex`) and the cohort-specific ATT breakdown (`output/tables/spec1_cohort_atts.tex`).
+
+```{r}
+#| label: spec1-estimate
+
+run_cs_did <- function(df,
+                       yname = "delta_l_pct",
+                       tname = "year",
+                       idname = "id_muni",
+                       gname = "g_i",
+                       xformla = ~ 1,
+                       control_group = "nevertreated",
+                       base_period = "universal",
+                       est_method = "dr",
+                       biters = BITERS_MAIN,
+                       min_e = EVENT_MIN,
+                       max_e = EVENT_MAX,
+                       seed = SEED) {
+  set.seed(seed)
+
+  df_clean <- df |>
+    dplyr::filter(!is.na(.data[[yname]]), !is.na(.data[[gname]])) |>
+    dplyr::arrange(.data[[idname]], .data[[tname]])
+
+  n_id   <- dplyr::n_distinct(df_clean[[idname]])
+  n_yr   <- dplyr::n_distinct(df_clean[[tname]])
+  is_bal <- (nrow(df_clean) == as.numeric(n_id) * as.numeric(n_yr))
+
+  att_gt_obj <- did::att_gt(
+    yname                  = yname,
+    tname                  = tname,
+    idname                 = idname,
+    gname                  = gname,
+    xformla                = xformla,
+    data                   = as.data.frame(df_clean),
+    panel                  = TRUE,
+    allow_unbalanced_panel = !is_bal,
+    control_group          = control_group,
+    anticipation           = 0,
+    est_method             = est_method,
+    base_period            = base_period,
+    bstrap                 = TRUE,
+    cband                  = TRUE,
+    biters                 = biters,
+    clustervars            = idname,
+    pl                     = USE_PARALLEL,
+    cores                  = N_CORES,
+    print_details          = FALSE
+  )
+
+  agg_simple   <- did::aggte(att_gt_obj, type = "simple",   na.rm = TRUE, bstrap = TRUE, cband = TRUE, biters = biters)
+  agg_group    <- did::aggte(att_gt_obj, type = "group",    na.rm = TRUE, bstrap = TRUE, cband = TRUE, biters = biters)
+  agg_calendar <- did::aggte(att_gt_obj, type = "calendar", na.rm = TRUE, bstrap = TRUE, cband = TRUE, biters = biters)
+  agg_dynamic  <- did::aggte(
+    att_gt_obj,
+    type   = "dynamic",
+    min_e  = min_e,
+    max_e  = max_e,
+    na.rm  = TRUE,
+    bstrap = TRUE,
+    cband  = TRUE,
+    biters = biters
+  )
+
+  crit_dyn <- ifelse(is.null(agg_dynamic$crit.val.egt) || is.na(agg_dynamic$crit.val.egt), 1.96, agg_dynamic$crit.val.egt)
+  es_tbl <- tibble::tibble(
+    event_time = agg_dynamic$egt,
+    att        = agg_dynamic$att.egt,
+    se         = dplyr::coalesce(agg_dynamic$se.egt, 0.0)
+  ) |>
+    dplyr::mutate(
+      ci_low_pt   = att - 1.96 * se,
+      ci_high_pt  = att + 1.96 * se,
+      ci_low_sim  = att - crit_dyn * se,
+      ci_high_sim = att + crit_dyn * se,
+      period_type = factor(
+        dplyr::if_else(event_time < 0, "Pre-treatment", "Post-treatment"),
+        levels = c("Pre-treatment", "Post-treatment")
+      )
+    )
+
+  crit_grp <- ifelse(is.null(agg_group$crit.val.egt) || is.na(agg_group$crit.val.egt), 1.96, agg_group$crit.val.egt)
+  grp_tbl <- tibble::tibble(
+    cohort = agg_group$egt,
+    att    = agg_group$att.egt,
+    se     = dplyr::coalesce(agg_group$se.egt, 0.0)
+  ) |>
+    dplyr::mutate(
+      ci_low      = att - 1.96 * se,
+      ci_high     = att + 1.96 * se,
+      ci_low_sim  = att - crit_grp * se,
+      ci_high_sim = att + crit_grp * se
+    )
+
+  pre_es <- es_tbl |> dplyr::filter(event_time < 0, event_time != -1)
+  pre_max_abs_t <- if (nrow(pre_es) > 0L && any(pre_es$se > 0)) {
+    max(abs(pre_es$att[pre_es$se > 0] / pre_es$se[pre_es$se > 0]), na.rm = TRUE)
+  } else {
+    NA_real_
+  }
+
+  wpval <- if (length(att_gt_obj$Wpval) == 1L) as.numeric(att_gt_obj$Wpval) else NA_real_
+
+  summary_tbl <- tibble::tibble(
+    n_obs             = nrow(df_clean),
+    n_munis           = n_id,
+    n_treated_munis   = dplyr::n_distinct(df_clean[[idname]][df_clean[[gname]] > 0L]),
+    n_control_munis   = dplyr::n_distinct(df_clean[[idname]][df_clean[[gname]] == 0L]),
+    balanced_panel    = is_bal,
+    att_simple        = agg_simple$overall.att,
+    se_simple         = agg_simple$overall.se,
+    att_group_overall = agg_group$overall.att,
+    se_group_overall  = agg_group$overall.se,
+    att_dyn_overall   = agg_dynamic$overall.att,
+    se_dyn_overall    = agg_dynamic$overall.se,
+    pretrend_wald_p   = wpval,
+    pretrend_max_t    = pre_max_abs_t
+  )
+
+  list(
+    att_gt       = att_gt_obj,
+    agg_simple   = agg_simple,
+    agg_group    = agg_group,
+    agg_calendar = agg_calendar,
+    agg_dynamic  = agg_dynamic,
+    es_tbl       = es_tbl,
+    grp_tbl      = grp_tbl,
+    summary_tbl  = summary_tbl
+  )
+}
+
+res_1a <- run_cs_did(df_spec1_main)
+res_1b <- run_cs_did(df_spec1_unch)
+res_1c <- if (!is.null(df_spec1_never_uc)) run_cs_did(df_spec1_never_uc) else NULL
+res_1d <- run_cs_did(df_spec1_ce)
+res_1e <- run_cs_did(df_spec1_ce_unch)
+res_1f <- run_cs_did(df_spec1_nopr)
+
+# 1. Main ATT & pre-trend summary table
+spec1_summary <- dplyr::bind_rows(
+  res_1a$summary_tbl |> dplyr::mutate(specification = "1A: 6 Core States (Full)", .before = 1),
+  res_1b$summary_tbl |> dplyr::mutate(specification = "1B: 6 Core States (Unchanged 1980-2025)", .before = 1),
+  if (!is.null(res_1c)) res_1c$summary_tbl |> dplyr::mutate(specification = "1C: Never-Had-UC Controls (Full)", .before = 1),
+  res_1d$summary_tbl |> dplyr::mutate(specification = "1D: Ceará Placebo (Full)", .before = 1),
+  res_1e$summary_tbl |> dplyr::mutate(specification = "1E: Ceará Placebo (Unchanged 1980-2025)", .before = 1),
+  res_1f$summary_tbl |> dplyr::mutate(specification = "1F: Excl. Paraná (5 Core States)", .before = 1)
+)
+readr::write_csv(spec1_summary, file.path(TAB_DIR, "spec1_att_summary.csv"))
+
+spec1_es_all <- dplyr::bind_rows(
+  res_1a$es_tbl |> dplyr::mutate(specification = "1A: Full Sample"),
+  res_1b$es_tbl |> dplyr::mutate(specification = "1B: Unchanged 1980-2025"),
+  if (!is.null(res_1c)) res_1c$es_tbl |> dplyr::mutate(specification = "1C: Never-Had-UC Controls"),
+  res_1d$es_tbl |> dplyr::mutate(specification = "1D: Ceará Placebo (Full)"),
+  res_1e$es_tbl |> dplyr::mutate(specification = "1E: Ceará Placebo (Unchanged)"),
+  res_1f$es_tbl |> dplyr::mutate(specification = "1F: Excl. Paraná (5 Core States)")
+)
+readr::write_csv(spec1_es_all, file.path(TAB_DIR, "spec1_event_study.csv"))
+
+spec1_tex_tbl <- spec1_summary |>
+  dplyr::transmute(
+    Specification = specification,
+    `Treated`     = scales::comma(n_treated_munis),
+    `Control`     = scales::comma(n_control_munis),
+    `Simple ATT`  = sprintf("%.4f (%.4f)", att_simple, se_simple),
+    `Dynamic ATT` = sprintf("%.4f (%.4f)", att_dyn_overall, se_dyn_overall),
+    `Pre-Trend p` = sprintf("%.3f", pretrend_wald_p),
+    `Max |t|`     = sprintf("%.2f", pretrend_max_t)
+  )
+
+writeLines(
+  knitr::kable(spec1_tex_tbl, format = "latex", booktabs = TRUE, align = c("l", "r", "r", "r", "r", "r", "r")),
+  file.path(TAB_DIR, "spec1_att_summary.tex")
+)
+
+# 2. Cohort-specific ATT table (Sample 1A)
+cohort_counts <- df_spec1_main |>
+  dplyr::filter(g_i > 0L) |>
+  dplyr::distinct(code_muni, cohort = g_i, uf) |>
+  dplyr::group_by(cohort) |>
+  dplyr::summarise(
+    State   = paste(sort(unique(uf)), collapse = "/"),
+    Treated = dplyr::n(),
+    .groups = "drop"
+  )
+
+spec1_cohort_tbl <- res_1a$grp_tbl |>
+  dplyr::left_join(cohort_counts, by = "cohort") |>
+  dplyr::arrange(cohort)
+readr::write_csv(spec1_cohort_tbl, file.path(TAB_DIR, "spec1_cohort_atts.csv"))
+
+spec1_cohort_tex_tbl <- spec1_cohort_tbl |>
+  dplyr::transmute(
+    Cohort       = sprintf("%d (%s)", cohort, State),
+    `Treated`    = scales::comma(Treated),
+    `Cohort ATT` = sprintf("%.4f", att),
+    `SE`         = sprintf("%.4f", se),
+    `95% CI`     = sprintf("[%.4f, %.4f]", ci_low, ci_high)
+  ) |>
+  dplyr::bind_rows(
+    tibble::tibble(
+      Cohort       = "Overall Group ATT",
+      `Treated`    = scales::comma(res_1a$summary_tbl$n_treated_munis[1L]),
+      `Cohort ATT` = sprintf("%.4f", res_1a$summary_tbl$att_group_overall[1L]),
+      `SE`         = sprintf("%.4f", res_1a$summary_tbl$se_group_overall[1L]),
+      `95% CI`     = sprintf(
+        "[%.4f, %.4f]",
+        res_1a$summary_tbl$att_group_overall[1L] - 1.96 * res_1a$summary_tbl$se_group_overall[1L],
+        res_1a$summary_tbl$att_group_overall[1L] + 1.96 * res_1a$summary_tbl$se_group_overall[1L]
+      )
+    )
+  )
+
+writeLines(
+  knitr::kable(spec1_cohort_tex_tbl, format = "latex", booktabs = TRUE, align = c("l", "r", "r", "r", "r")),
+  file.path(TAB_DIR, "spec1_cohort_atts.tex")
+)
+
+# Display formatted tables
+spec1_summary |>
+  dplyr::select(
+    specification, n_treated_munis, n_control_munis,
+    att_simple, se_simple, att_dyn_overall, se_dyn_overall,
+    pretrend_wald_p, pretrend_max_t
+  ) |>
+  gt::gt() |>
+  gt::tab_header(
+    title    = "Specification 1: Callaway & Sant'Anna ATT & Pre-Trend Summary",
+    subtitle = "Outcome: Gross Land Use Conversion (percentage points of municipal area); No Initial UCs"
+  ) |>
+  gt::fmt_number(columns = c(att_simple, se_simple, att_dyn_overall, se_dyn_overall, pretrend_wald_p, pretrend_max_t), decimals = 4) |>
+  gt::fmt_integer(columns = c(n_treated_munis, n_control_munis))
+
+spec1_cohort_tex_tbl |>
+  gt::gt() |>
+  gt::tab_header(
+    title    = "Specification 1A: Group-Specific ATT by Enactment Cohort",
+    subtitle = "Outcome: Gross Land Use Conversion (percentage points); No Initial UCs"
+  )
+```
+
+---
+
+## Visuals
+
+#### Dynamic Event-Study & Ceará Placebo Figures
+
+**Overview:**
+
+1. Generate the dynamic event-study plot (`fig_spec1_1_event_study_main`) comparing Sample 1A (Full) and Sample 1B (Unchanged 1980–2025) on a shared vertical axis with 95% pointwise confidence interval arms and hollow pre-treatment vs. solid post-treatment markers.
+2. Generate the side-by-side faceted Ceará placebo comparison (`fig_spec1_2_ceara_placebo`) on a shared vertical axis directly from `res_1a$es_tbl` and `res_1d$es_tbl`.
+3. Export both figures as `.png`, vector `.pdf`, and standalone `_caption.tex` source notes to `output/figures/`.
+
+```{r}
+#| label: spec1-visuals
+#| fig-width: 9.5
+#| fig-height: 5.8
+
+# ------------------------------------------------------------------------------
+# Figure S1.1: Dynamic Event-Study Plot (Samples 1A & 1B; Arms Only, Shared Y)
+# ------------------------------------------------------------------------------
+es_main_plot_df <- dplyr::bind_rows(
+  res_1a$es_tbl |> dplyr::mutate(specification = "1A: Full Sample"),
+  res_1b$es_tbl |> dplyr::mutate(specification = "1B: Unchanged 1980-2025")
+) |>
+  dplyr::mutate(
+    specification = factor(specification, levels = c("1A: Full Sample", "1B: Unchanged 1980-2025")),
+    period_type   = factor(period_type, levels = c("Pre-treatment", "Post-treatment"))
+  )
+
+p_es_main <- ggplot2::ggplot(es_main_plot_df, ggplot2::aes(x = event_time, y = att)) +
+  ggplot2::geom_hline(yintercept = 0, linetype = "solid", color = "#000000", linewidth = 0.50) +
+  ggplot2::geom_vline(xintercept = -0.5, linetype = "solid", color = PAL$neutral_line, linewidth = 0.55) +
+  ggplot2::geom_errorbar(
+    data = dplyr::filter(es_main_plot_df, event_time != -1L),
+    ggplot2::aes(ymin = ci_low_pt, ymax = ci_high_pt, color = period_type),
+    width = 0.24, linewidth = 0.65
+  ) +
+  ggplot2::geom_line(color = PAL$primary_dark, linewidth = 0.55, alpha = 0.70) +
+  ggplot2::geom_point(
+    ggplot2::aes(color = period_type, fill = period_type),
+    shape = 21, size = 2.5, stroke = 0.85
+  ) +
+  ggplot2::facet_wrap(~ specification, ncol = 1, scales = "fixed") +
+  ggplot2::scale_color_manual(
+    values = c("Pre-treatment" = PAL$primary_light, "Post-treatment" = PAL$primary)
+  ) +
+  ggplot2::scale_fill_manual(
+    values = c("Pre-treatment" = "#FFFFFF", "Post-treatment" = PAL$primary)
+  ) +
+  ggplot2::scale_x_continuous(breaks = seq(EVENT_MIN, EVENT_MAX, by = 2)) +
+  ggplot2::labs(
+    title    = "Specification 1: Dynamic Event-Study ATTs (No Initial UCs)",
+    subtitle = NULL,
+    x        = "Years Relative to ICMS-E Enactment (t - g)",
+    y        = "ATT on Land Use Conversion (percentage points)",
+    caption  = NULL
+  ) +
+  theme_icmse()
+
+save_fig(p_es_main, "fig_spec1_1_event_study_main", width = 9.0, height = 7.2)
+
+writeLines(
+  c(
+    "\\par\\vspace{0.35em}",
+    "\\begin{minipage}{\\linewidth}",
+    "\\footnotesize",
+    paste0(
+      "\\textit{Notes:} Callaway and Sant'Anna (2021) dynamic event-study ATTs on annual gross land use conversion ",
+      "($\\Delta L_{i,t}$, percentage points of municipal area) for municipalities without initial Conservation Units, ",
+      "indexed by event time $t - g$ where $g$ is the state's ICMS-E enactment year. ",
+      "Top panel uses the full 6-state sample (", scales::comma(res_1a$summary_tbl$n_treated_munis), " treated, ",
+      scales::comma(res_1a$summary_tbl$n_control_munis), " controls); bottom panel restricts to 1980--2025 border-unchanged ",
+      "municipalities (", scales::comma(res_1b$summary_tbl$n_treated_munis), " treated, ",
+      scales::comma(res_1b$summary_tbl$n_control_munis), " controls). Universal base period $t - g = -1$; ",
+      "vertical error bars show 95\\% pointwise confidence intervals ",
+      "(1,000 municipality-clustered multiplier bootstrap draws)."
+    ),
+    "\\end{minipage}"
+  ),
+  file.path(FIG_DIR, "fig_spec1_1_event_study_main_caption.tex")
+)
+print(p_es_main)
+
+# ------------------------------------------------------------------------------
+# Figure S1.2: Ceará Placebo vs. Main Sample Event-Study Comparison (Faceted)
+# ------------------------------------------------------------------------------
+es_ce_comp <- dplyr::bind_rows(
+  res_1a$es_tbl |> dplyr::mutate(series_lbl = "ICMS-E (6 Core States)"),
+  res_1d$es_tbl |> dplyr::mutate(series_lbl = "Ceará Placebo")
+) |>
+  dplyr::mutate(
+    series_lbl = factor(series_lbl, levels = c("ICMS-E (6 Core States)", "Ceará Placebo"))
+  )
+
+p_ce_placebo <- ggplot2::ggplot(es_ce_comp, ggplot2::aes(x = event_time, y = att, color = series_lbl, fill = series_lbl)) +
+  ggplot2::geom_hline(yintercept = 0, linetype = "solid", color = "#000000", linewidth = 0.50) +
+  ggplot2::geom_vline(xintercept = -0.5, linetype = "solid", color = PAL$neutral_line, linewidth = 0.55) +
+  ggplot2::geom_ribbon(ggplot2::aes(ymin = ci_low_pt, ymax = ci_high_pt), alpha = 0.18, color = NA) +
+  ggplot2::geom_line(linewidth = 0.85) +
+  ggplot2::geom_point(size = 2.1) +
+  ggplot2::facet_wrap(~ series_lbl, ncol = 2, scales = "fixed") +
+  ggplot2::scale_color_manual(values = c("ICMS-E (6 Core States)" = PAL$primary, "Ceará Placebo" = PAL$primary_light)) +
+  ggplot2::scale_fill_manual(values = c("ICMS-E (6 Core States)" = PAL$primary, "Ceará Placebo" = PAL$primary_light)) +
+  ggplot2::scale_x_continuous(breaks = seq(EVENT_MIN, EVENT_MAX, by = 2)) +
+  ggplot2::guides(color = "none", fill = "none") +
+  ggplot2::labs(
+    title    = "Specification 1: Main Sample vs. Ceará Non-UC Placebo (No Initial UCs)",
+    subtitle = NULL,
+    x        = "Years Relative to Policy Enactment (t - g)",
+    y        = "ATT on Land Use Conversion (percentage points)",
+    caption  = NULL
+  ) +
+  theme_icmse()
+
+save_fig(p_ce_placebo, "fig_spec1_2_ceara_placebo", width = 9.5, height = 4.6)
+
+writeLines(
+  c(
+    "\\par\\vspace{0.35em}",
+    "\\begin{minipage}{\\linewidth}",
+    "\\footnotesize",
+    paste0(
+      "\\textit{Notes:} Dynamic Callaway and Sant'Anna (2021) ATTs comparing the six core ICMS-E states ",
+      "(", scales::comma(res_1a$summary_tbl$n_treated_munis), " treated municipalities) against the Cear\\'{a} ",
+      "solid-waste-only placebo (", scales::comma(res_1d$summary_tbl$n_treated_munis), " treated municipalities; ",
+      "enacted 2008, zero UC weight) using the same eight non-Amazon never-treated control states on a shared vertical axis, ",
+      "indexed by event time $t - g$ where $g$ is the state's enactment year. Shaded ribbons denote 95\\% pointwise confidence intervals."
+    ),
+    "\\end{minipage}"
+  ),
+  file.path(FIG_DIR, "fig_spec1_2_ceara_placebo_caption.tex")
+)
+print(p_ce_placebo)
+```
+
+#### Spatial Sample Distribution Map
+
+**Overview:**
+
+1. Load pre-simplified Brazilian state boundaries (`data/raw/geospatial/br_states_2020_simplified.gpkg`) and planar-simplified 2025 municipal polygons (`dTolerance = 0.008`, avoiding slow spherical unions) in an isolated chunk.
+2. Render the zero-initial-UC spatial sample map (`fig_spec1_3_spatial_sample_map`) with thin black municipal borders, crisp state outlines, and consistent project color coding (dark green = ICMS-E; light green = Ceará placebo; burnt orange = never-treated controls).
+3. Export `.png`, vector `.pdf`, and standalone `_caption.tex` to `output/figures/`.
+
+```{r}
+#| label: spec1-visuals-map
+#| fig-width: 7.8
+#| fig-height: 7.4
+
+if (file.exists(MUNI_GPKG_PATH)) {
+  # 1. Load pre-simplified state boundaries
+  if (!file.exists(STATES_GPKG_PATH)) {
+    dir.create(dirname(STATES_GPKG_PATH), recursive = TRUE, showWarnings = FALSE)
+    states_dl <- geobr::read_state(year = 2020, simplified = TRUE, showProgress = FALSE)
+    sf::st_write(states_dl, STATES_GPKG_PATH, delete_dsn = TRUE, quiet = TRUE)
+  }
+  state_borders_sf <- sf::st_read(STATES_GPKG_PATH, quiet = TRUE)
+
+  # 2. Simplify 2025 municipalities in planar mode for fast rendering
+  muni_raw_sf <- sf::st_read(MUNI_GPKG_PATH, quiet = TRUE) |>
+    dplyr::mutate(code_muni = stringr::str_pad(as.character(code_muni), 7, pad = "0"))
+
+  old_s2 <- suppressMessages(sf::sf_use_s2(FALSE))
+  muni_sf <- tryCatch(
+    suppressWarnings(sf::st_simplify(muni_raw_sf, dTolerance = 0.008, preserveTopology = TRUE)),
+    finally = suppressMessages(sf::sf_use_s2(old_s2))
+  )
+
+  tr_codes <- unique(df_spec1_main$code_muni[df_spec1_main$g_i > 0L])
+  ct_codes <- unique(df_spec1_main$code_muni[df_spec1_main$g_i == 0L])
+  ce_codes <- unique(df_spec1_ce$code_muni[df_spec1_ce$g_i > 0L])
+
+  muni_map_sf <- muni_sf |>
+    dplyr::mutate(
+      sample_group = dplyr::case_when(
+        code_muni %in% tr_codes ~ "ICMS-E (No Initial UC)",
+        code_muni %in% ce_codes ~ "Ceará Placebo (No Initial UC)",
+        code_muni %in% ct_codes ~ "No ICMS-E Control (No Initial UC)",
+        TRUE ~ "Out of Sample"
+      ),
+      sample_group = factor(
+        sample_group,
+        levels = c(
+          "ICMS-E (No Initial UC)",
+          "Ceará Placebo (No Initial UC)",
+          "No ICMS-E Control (No Initial UC)",
+          "Out of Sample"
+        )
+      )
+    )
+
+  p_map1 <- ggplot2::ggplot(muni_map_sf) +
+    ggplot2::geom_sf(ggplot2::aes(fill = sample_group), color = "#111111", linewidth = 0.06) +
+    ggplot2::geom_sf(data = state_borders_sf, fill = NA, color = "#000000", linewidth = 0.25) +
+    ggplot2::scale_fill_manual(
+      values = c(
+        "ICMS-E (No Initial UC)"            = PAL$primary,
+        "Ceará Placebo (No Initial UC)"     = PAL$primary_light,
+        "No ICMS-E Control (No Initial UC)" = PAL$secondary,
+        "Out of Sample"                     = "#E2E8F0"
+      )
+    ) +
+    ggplot2::coord_sf(datum = NA) +
+    ggplot2::guides(fill = ggplot2::guide_legend(nrow = 2, byrow = TRUE)) +
+    ggplot2::labs(
+      title    = "Specification 1: Geographic Distribution of Zero-Initial-UC Municipalities",
+      subtitle = NULL,
+      caption  = NULL
+    ) +
+    theme_icmse() +
+    ggplot2::theme(
+      axis.text        = ggplot2::element_blank(),
+      axis.title       = ggplot2::element_blank(),
+      axis.line        = ggplot2::element_blank(),
+      axis.ticks       = ggplot2::element_blank(),
+      panel.grid.major = ggplot2::element_blank()
+    )
+
+  save_fig(p_map1, "fig_spec1_3_spatial_sample_map", width = 7.8, height = 7.4)
+
+  writeLines(
+    c(
+      "\\par\\vspace{0.35em}",
+      "\\begin{minipage}{\\linewidth}",
+      "\\footnotesize",
+      paste0(
+        "\\textit{Notes:} Spatial distribution of municipalities without pre-enactment Conservation Units across ",
+        "the 15-state study sample (IBGE 2025 boundaries via \\texttt{geobr} \\citep{pereira_geobr_2024}). ",
+        "Dark green denotes the six core ICMS-E states (", scales::comma(length(tr_codes)), " municipalities); ",
+        "light green denotes the Cear\\'{a} placebo (", scales::comma(length(ce_codes)), " municipalities); ",
+        "burnt orange denotes the eight non-Amazon never-treated control states (", scales::comma(length(ct_codes)), " municipalities)."
+      ),
+      "\\end{minipage}"
+    ),
+    file.path(FIG_DIR, "fig_spec1_3_spatial_sample_map_caption.tex")
+  )
+  print(p_map1)
+}
+```

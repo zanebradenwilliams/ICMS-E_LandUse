@@ -1,0 +1,7 @@
+sample,total_munis,treated_munis,control_munis,n_cohorts
+1A: 6 Core States (Full),3248,1774,1474,6
+1B: 6 Core States (Unchanged 1980-2025),1844,973,871,6
+1C: Never-Had-UC Controls,2739,1774,965,6
+1D: Ceará Placebo (Full),1241,109,1132,1
+1E: Ceará Placebo (Unchanged 1980-2025),732,61,671,1
+1F: Excl. Paraná (5 Core States),2881,1407,1474,5

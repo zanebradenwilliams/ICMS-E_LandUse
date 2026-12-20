@@ -1,0 +1,24 @@
+\begin{table}
+
+\caption{Specification 3 (2SLS): Effect of UC ICMS-E Relative to Pre-Treatment-Predicted Total ICMS on Annual Land Use Conversion (\% of Municipal Area)}
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tabular}[t]{llrrrrrrrrc}
+\toprule
+Spec & Description & Obs. & FS $F$ & 2SLS (\%) & SE (Muni) & SE (2-Way) & SE (DK) & SE (Conley) & AR $p$ & AR 95\% CI\\
+\midrule
+3A & Full: Winsorized $\rho$ (Main) & 5,082 & 74.8 & -0.9197** & (0.4290) & (0.4901) & (0.5130) & (0.5565) & 0.023 & {}[-1.863, -0.123]\\
+3B & Full: Log(1 + $\rho$) & 5,082 & 82.3 & -1.4746** & (0.7180) & (0.8146) & (0.8216) & (0.9254) & 0.023 & {}[-3.104, -0.189]\\
+3C & Full: Raw $\rho$ & 5,082 & 30.0 & -1.0085* & (0.5306) & (0.6098) & (0.5965) & (0.6834) & 0.023 & {}[-2.423, -0.124]\\
+3D & Full: Non-APA Instrument & 3,759 & 160.8 & -0.5154** & (0.2563) & (0.2643) & (0.2201) & (0.1925) & 0.055 & {}[-1.011, 0.011]\\
+3E & Full: State $\times$ Year FE & 5,082 & 100.0 & -0.6330** & (0.2818) & (0.3077) & (0.3086) & (0.3249) & 0.025 & {}[-1.214, -0.083]\\
+\addlinespace
+3F & Unchanged 1991: Winsorized $\rho$ & 3,746 & 23.0 & -1.3531 & (0.8420) & (0.8761) & (0.7418) & (0.8557) & 0.080 & {}[-3.542, 0.160]\\
+3G & Unchanged 1991: Log(1 + $\rho$) & 3,746 & 35.8 & -2.1133 & (1.3573) & (1.4068) & (1.1422) & (1.3487) & 0.080 & {}[-5.535, 0.233]\\
+3H & Unchanged 1991: Non-APA Instrument & 2,680 & 23.3 & -0.8167* & (0.4645) & (0.4604) & (0.3252) & (0.3111) & 0.117 & {}[-1.754, 0.262]\\
+3I & Unchanged 1991: State $\times$ Year FE & 3,746 & 34.6 & -0.9867* & (0.5880) & (0.6002) & (0.5154) & (0.5508) & 0.097 & {}[-2.269, 0.193]\\
+3J & Unchanged 1980: Winsorized $\rho$ & 3,262 & 1.2 & -3.2516 & (3.1811) & (3.2546) & (1.8658) & (3.8298) & 0.000 & Disjoint / Unbounded\\
+\bottomrule
+\end{tabular}%
+}
+\end{table}

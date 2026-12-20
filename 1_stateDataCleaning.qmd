@@ -1,0 +1,2799 @@
+---
+title: "1. State Data Cleaning"
+author: "Zane Williams"
+format: html
+execute:
+  eval: false
+---
+
+# 1. State Data Cleaning
+
+All data acquisition and cleaning for state-level ICMS Ecológico (ICMS-E) transfers and environmental indices take place in this Quarto document. Because data availability, reporting agencies, and file formats differ across Brazilian states, each state has dedicated download and cleaning chunks that standardize outputs to a common municipality-year panel keyed by official 7-digit IBGE municipality codes (`code_muni`).
+
+Data sources were identified using Chrome's built-in translation, manually verified for content and completeness, and assembled into a reproducible pipeline with AI assistance from Gemini 4 Neon.
+
+**Reproducibility note:** This notebook cannot be executed all at once. You will need to connect to a VPN routed through Brazil for some chunks (required for geo-blocked portals such as CEPERJ in Rio de Janeiro) and disconnect from it for others (SEFAZ in Rio Grande do Sol). Please ensure the project's Python virtual environment (`.venv`) is active. All download chunks default to `FORCE_DOWNLOAD = False` so previously downloaded raw files are reused without redundant scraping.
+
+## Libraries & Environment Setup
+
+**Overview:**
+
+1. Load core R packages for tabular manipulation (`tidyverse`) and Brazilian geospatial workflows (`terra`, `sf`, `geobr`).
+2. Bind `reticulate` to the project-local Python virtual environment (`.venv`) so all subsequent Python chunks execute reproducibly with the pinned package versions.
+
+```{r}
+#| label: setup-libraries
+
+# Core data manipulation and Brazilian geospatial packages
+library(tidyverse)
+library(terra)
+library(sf)
+library(geobr)
+
+# Bind reticulate to the project-local Python virtual environment (Windows path)
+reticulate::use_python(
+  file.path(getwd(), ".venv", "Scripts", "python.exe"),
+  required = TRUE
+)
+```
+
+---
+
+## Data for ICMS-E Municipalities
+
+### Pernambuco (PE)
+
+**Data Sources:**
+
+* **Tribunal de Contas do Estado de Pernambuco (TCE-PE) — Portal *Repasse do ICMS Ecológico* (2013–2025 spreadsheets):**
+  * **License:** No explicit Creative Commons/SPDX license badge is stated on the portal; published as public government transparency data under Brazil's Access to Information Law (*Lei nº 12.527/2011*) and Pernambuco State Law No. 14,804/2012 (free public access and academic reuse with source attribution).
+  * **APA Citation:** Tribunal de Contas do Estado de Pernambuco. (2013–2025). *Repasse do ICMS Ecológico aos municípios pernambucanos (2013–2025)* [Data set]. https://www.tcepe.tc.br/internet/index.php/repasse-do-icms-ecologico
+* **Instituto Brasileiro de Geografia e Estatística (IBGE) — Localidades API (UF 26):**
+  * **License:** Public Brazilian government open data under the Access to Information Law (*Lei nº 12.527/2011*) and National Open Data Policy (*Decreto nº 8.777/2016*); free public and academic reuse with attribution (no formal SPDX badge on API endpoint).
+  * **APA Citation:** Instituto Brasileiro de Geografia e Estatística. (n.d.). *API de Localidades: Municípios de Pernambuco (UF 26)* [Data set]. https://servicodados.ibge.gov.br/api/v1/localidades/estados/26/municipios
+
+#### Download TCE-PE Portal Spreadsheets (2013–2019)
+
+**Overview:**
+
+1. Fetch the TCE-PE ICMS-E hub page and follow one level of internal year subpages for 2013–2019.
+2. Filter out non-target files (multi-year comparative tables, e-books, and PDFs) and keep only annual `.xlsx`/`.xls` spreadsheets.
+3. Download each spreadsheet to `data/raw/pe_icms_e/` with a standardized `{year}__{filename}` prefix and print a download manifest flagging any missing years.
+
+```{python}
+#| label: pe-download-portal
+
+import re
+import time
+from pathlib import Path
+from urllib.parse import unquote, urljoin, urlparse
+
+import pandas as pd
+import requests
+from bs4 import BeautifulSoup
+
+# Configuration
+BASE_URL = "https://www.tcepe.tc.br/internet/index.php/repasse-do-icms-ecologico"
+TARGET_YEARS = set(range(2013, 2020))
+RAW_DIR = Path("data/raw/pe_icms_e")
+RAW_DIR.mkdir(parents=True, exist_ok=True)
+FORCE_DOWNLOAD = False
+
+EXCLUDE_KEYWORDS = ("comparativo", "ebook", "livro")
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+    )
+}
+
+session = requests.Session()
+session.headers.update(HEADERS)
+
+
+def is_unwanted(text: str, url: str = "") -> bool:
+    """Reject comparative multi-year files, e-books, and non-annual links."""
+    combined = f"{text} {unquote(url)}".lower()
+    if any(kw in combined for kw in EXCLUDE_KEYWORDS):
+        return True
+    distinct_years = set(re.findall(r"\b(20\d{2})\b", text or ""))
+    return len(distinct_years) > 1
+
+
+def get_links(url: str) -> list[tuple[str, str]]:
+    """Fetch a webpage and return all (absolute_url, anchor_text) pairs."""
+    resp = session.get(url, timeout=30)
+    resp.raise_for_status()
+    soup = BeautifulSoup(resp.text, "html.parser")
+    links = []
+    for a in soup.find_all("a", href=True):
+        full_url = urljoin(url, a["href"].strip())
+        text = " ".join(a.get_text(" ", strip=True).split())
+        links.append((full_url, text))
+    return links
+
+
+def detect_year(text: str, url: str) -> int | None:
+    """Extract the most relevant target year (2013–2019) from link text or URL."""
+    for s in (text, unquote(url)):
+        years = [int(y) for y in re.findall(r"\b(20\d{2})\b", s)]
+        matches = [y for y in years if y in TARGET_YEARS]
+        if matches:
+            return matches[-1]
+    return None
+
+
+def is_spreadsheet(url: str) -> bool:
+    """Return True if the URL path ends with an Excel extension."""
+    return urlparse(url).path.lower().endswith((".xlsx", ".xls"))
+
+
+# 1. Crawl main portal page and 1-level year subpages on tcepe.tc.br
+direct_files: dict[str, dict] = {}
+subpages_to_visit: list[tuple[str, int | None]] = []
+
+for url, text in get_links(BASE_URL):
+    if is_unwanted(text, url):
+        continue
+    yr = detect_year(text, url)
+    if is_spreadsheet(url):
+        if yr in TARGET_YEARS:
+            direct_files[url] = {"year": yr, "text": text, "url": url}
+    elif "tcepe.tc.br" in urlparse(url).netloc and yr in TARGET_YEARS:
+        if not urlparse(url).path.lower().endswith(".pdf"):
+            subpages_to_visit.append((url, yr))
+
+for sub_url, parent_yr in dict.fromkeys(subpages_to_visit):
+    try:
+        time.sleep(0.5)
+        for url, text in get_links(sub_url):
+            if is_unwanted(text, url):
+                continue
+            if is_spreadsheet(url):
+                yr = detect_year(text, url) or parent_yr
+                if yr in TARGET_YEARS:
+                    direct_files[url] = {"year": yr, "text": text, "url": url}
+    except requests.RequestException as e:
+        print(f"Warning: could not fetch subpage {sub_url}: {e}")
+
+# 2. Download discovered spreadsheets to data/raw/pe_icms_e/
+manifest = []
+for url, info in sorted(direct_files.items(), key=lambda kv: (kv[1]["year"], kv[0])):
+    yr = info["year"]
+    raw_name = Path(unquote(urlparse(url).path)).name
+    safe_name = re.sub(r"[^\w\-.() ]+", "_", raw_name)
+    dest = RAW_DIR / f"{yr}__{safe_name}"
+
+    if dest.exists() and not FORCE_DOWNLOAD:
+        status = "cached"
+    else:
+        try:
+            time.sleep(0.5)
+            r = session.get(url, timeout=60)
+            r.raise_for_status()
+            dest.write_bytes(r.content)
+            status = "downloaded"
+        except requests.RequestException as e:
+            status = f"error: {e}"
+
+    manifest.append({"year": yr, "file": dest.name, "status": status, "url": url})
+
+# 3. Print download manifest and check for missing years
+manifest_df = pd.DataFrame(manifest)
+if not manifest_df.empty:
+    print(manifest_df[["year", "file", "status"]].to_string(index=False))
+
+missing_years = (
+    sorted(TARGET_YEARS - set(manifest_df["year"]))
+    if not manifest_df.empty
+    else sorted(TARGET_YEARS)
+)
+if missing_years:
+    print("\nMissing 2013–2019 years:", missing_years)
+```
+
+#### Download TCE-PE Google Drive Spreadsheets (2020–2025)
+
+**Overview:**
+
+1. Crawl the TCE-PE portal and 1-level subpages to locate Google Drive folders, Google Sheets, and Drive file links for 2020–2025.
+2. Download each item into a temporary directory using `gdown` or the Google Sheets `.xlsx` export endpoint.
+3. Verify each file's true format via magic bytes (filtering out HTML error pages, PDFs, and out-of-range years) and copy valid Excel files into `data/raw/pe_icms_e/`.
+4. Print a download manifest and flag any years still missing spreadsheets.
+
+```{python}
+#| label: pe-download-gdrive
+
+import re
+import shutil
+import tempfile
+import time
+from pathlib import Path
+from urllib.parse import parse_qs, urljoin, urlparse
+
+import gdown
+import pandas as pd
+import requests
+from bs4 import BeautifulSoup
+
+# Configuration
+BASE_URL = "https://www.tcepe.tc.br/internet/index.php/repasse-do-icms-ecologico"
+TARGET_YEARS = set(range(2020, 2026))
+RAW_DIR = Path("data/raw/pe_icms_e")
+RAW_DIR.mkdir(parents=True, exist_ok=True)
+FORCE_DOWNLOAD = False
+
+EXCLUDE_KEYWORDS = ("comparativo", "ebook", "livro")
+VALID_EXCEL_EXTS = {".xlsx", ".xls"}
+
+session = requests.Session()
+session.headers.update({
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+    )
+})
+
+
+def is_unwanted_text(text: str) -> bool:
+    """Reject comparative multi-year files, e-books, and out-of-range years."""
+    t = (text or "").lower()
+    if any(kw in t for kw in EXCLUDE_KEYWORDS):
+        return True
+    distinct_years = set(re.findall(r"\b(20\d{2})\b", text or ""))
+    if len(distinct_years) > 1:
+        return True
+    if distinct_years and not any(int(y) in TARGET_YEARS for y in distinct_years):
+        return True
+    return False
+
+
+def extract_year(text: str) -> int | None:
+    """Return the latest target year (2020–2025) mentioned in text."""
+    years = [int(y) for y in re.findall(r"\b(20\d{2})\b", text or "")]
+    matches = [y for y in years if y in TARGET_YEARS]
+    return matches[-1] if matches else None
+
+
+def infer_year_for_link(a_tag, url: str) -> int | None:
+    """Infer year from link text, URL, enclosing HTML container, or preceding heading."""
+    for candidate in (a_tag.get_text(" ", strip=True), url):
+        yr = extract_year(candidate)
+        if yr:
+            return yr
+    parent = a_tag.find_parent(["li", "p", "td", "tr", "div"])
+    if parent:
+        parent_text = parent.get_text(" ", strip=True)
+        if not is_unwanted_text(parent_text):
+            yr = extract_year(parent_text)
+            if yr:
+                return yr
+    prev_hdr = a_tag.find_previous(["h1", "h2", "h3", "h4", "strong", "b"])
+    if prev_hdr:
+        return extract_year(prev_hdr.get_text(" ", strip=True))
+    return None
+
+
+def parse_gdrive_url(url: str) -> tuple[str | None, str | None]:
+    """Parse a Google Drive/Sheets URL into (kind, resource_id)."""
+    parsed = urlparse(url)
+    host = parsed.netloc.lower()
+    path = parsed.path
+
+    if "drive.google.com" not in host and "docs.google.com" not in host:
+        return None, None
+
+    for pattern, kind in (
+        (r"/folders/([a-zA-Z0-9_-]+)", "folder"),
+        (r"/spreadsheets/d/([a-zA-Z0-9_-]+)", "sheet"),
+        (r"/file/d/([a-zA-Z0-9_-]+)", "file"),
+    ):
+        m = re.search(pattern, path)
+        if m:
+            return kind, m.group(1)
+
+    qs = parse_qs(parsed.query)
+    if "id" in qs:
+        return "file", qs["id"][0]
+
+    return None, None
+
+
+def sniff_extension(filepath: Path) -> str:
+    """Determine true file type from magic bytes."""
+    head = filepath.read_bytes()[:8]
+    if head.startswith(b"PK\x03\x04"):
+        return ".xlsx"
+    if head.startswith(b"\xd0\xcf\x11\xe0"):
+        return ".xls"
+    if head.startswith(b"%PDF"):
+        return ".pdf"
+    if head.lstrip().lower().startswith((b"<!doc", b"<html")):
+        return ".html_error"
+    return filepath.suffix.lower() or ".bin"
+
+
+def collect_gdrive_links(url: str, fallback_year: int | None = None) -> tuple[dict, list]:
+    """Extract Google Drive/Sheets targets and 1-level internal subpages."""
+    resp = session.get(url, timeout=30)
+    resp.raise_for_status()
+    soup = BeautifulSoup(resp.text, "html.parser")
+
+    found_drive = {}
+    subpages = []
+
+    for a in soup.find_all("a", href=True):
+        full_url = urljoin(url, a["href"].strip())
+        text = " ".join(a.get_text(" ", strip=True).split())
+
+        if is_unwanted_text(text):
+            continue
+
+        yr = infer_year_for_link(a, full_url) or fallback_year
+        kind, gid = parse_gdrive_url(full_url)
+
+        if kind and gid:
+            # Allow folders through so individual files inside can be year-filtered
+            if kind != "folder" and yr not in TARGET_YEARS:
+                continue
+            found_drive[(kind, gid)] = {
+                "year": yr,
+                "kind": kind,
+                "id": gid,
+                "text": text,
+                "url": full_url,
+            }
+        elif (
+            fallback_year is None
+            and "tcepe.tc.br" in urlparse(full_url).netloc
+            and yr in TARGET_YEARS
+            and not urlparse(full_url).path.lower().endswith((".pdf", ".xls", ".xlsx"))
+        ):
+            subpages.append((full_url, yr))
+
+    return found_drive, subpages
+
+
+# 1. Discover Google Drive / Sheets links on main page + 1-level subpages
+drive_items, subpages = collect_gdrive_links(BASE_URL)
+for sub_url, parent_yr in dict.fromkeys(subpages):
+    try:
+        time.sleep(0.5)
+        sub_drive, _ = collect_gdrive_links(sub_url, fallback_year=parent_yr)
+        drive_items.update(sub_drive)
+    except requests.RequestException as e:
+        print(f"Warning: could not fetch subpage {sub_url}: {e}")
+
+print(f"Found {len(drive_items)} target Google Drive/Sheets links for 2020–2025.")
+
+# 2. Download each discovered resource and validate file types
+manifest = []
+for (kind, gid), info in sorted(
+    drive_items.items(), key=lambda kv: (kv[1]["year"] or 9999, kv[0][1])
+):
+    yr = info["year"]
+    try:
+        time.sleep(0.5)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+
+            if kind == "folder":
+                gdown.download_folder(id=gid, output=str(tmp_dir), quiet=True, remaining_ok=True)
+            elif kind == "sheet":
+                export_url = f"https://docs.google.com/spreadsheets/d/{gid}/export?format=xlsx"
+                r = session.get(export_url, timeout=60)
+                r.raise_for_status()
+                safe_label = re.sub(r"[^\w\-.() ]+", "_", info["text"] or gid)[:80]
+                (tmp_dir / f"{safe_label}.xlsx").write_bytes(r.content)
+            else:  # kind == "file"
+                downloaded = gdown.download(id=gid, output=f"{tmp_dir}/", quiet=True)
+                if downloaded is None:
+                    # Fallback if Drive file ID points to a native Google Sheet
+                    export_url = f"https://docs.google.com/spreadsheets/d/{gid}/export?format=xlsx"
+                    r = session.get(export_url, timeout=60)
+                    r.raise_for_status()
+                    (tmp_dir / f"{gid}.xlsx").write_bytes(r.content)
+
+            downloaded_files = [p for p in tmp_dir.rglob("*") if p.is_file()]
+            if not downloaded_files:
+                manifest.append({
+                    "year": yr, "kind": kind, "file": None,
+                    "status": "no_files_downloaded", "url": info["url"],
+                })
+                continue
+
+            for f in downloaded_files:
+                ext = sniff_extension(f)
+                if ext == ".html_error":
+                    manifest.append({
+                        "year": yr, "kind": kind, "file": f.name,
+                        "status": "error: got HTML (private link or rate-limited)",
+                        "url": info["url"],
+                    })
+                    continue
+
+                if ext not in VALID_EXCEL_EXTS or is_unwanted_text(f.name):
+                    manifest.append({
+                        "year": yr, "kind": kind, "file": f.name,
+                        "status": f"skipped ({ext})",
+                        "url": info["url"],
+                    })
+                    continue
+
+                file_yr = extract_year(f.name) or yr
+                if file_yr not in TARGET_YEARS:
+                    manifest.append({
+                        "year": file_yr, "kind": kind, "file": f.name,
+                        "status": "skipped (year out of range)",
+                        "url": info["url"],
+                    })
+                    continue
+
+                clean_stem = re.sub(r"[^\w\-.() ]+", "_", f.stem)
+                dest = RAW_DIR / f"{file_yr}__{clean_stem}{ext}"
+
+                if dest.exists() and not FORCE_DOWNLOAD:
+                    status = "cached"
+                else:
+                    shutil.copy2(f, dest)
+                    status = "downloaded"
+
+                manifest.append({
+                    "year": file_yr, "kind": kind, "file": dest.name,
+                    "status": status, "url": info["url"],
+                })
+
+    except Exception as e:
+        manifest.append({
+            "year": yr, "kind": kind, "file": None,
+            "status": f"error: {e}", "url": info["url"],
+        })
+
+# 3. Print manifest and verify 2020–2025 coverage
+manifest_df = pd.DataFrame(manifest)
+if not manifest_df.empty:
+    print(manifest_df[["year", "kind", "file", "status"]].to_string(index=False))
+    still_missing = sorted(
+        TARGET_YEARS - set(
+            manifest_df.loc[
+                manifest_df["status"].isin(["downloaded", "cached"])
+                & manifest_df["file"].fillna("").str.endswith((".xlsx", ".xls")),
+                "year",
+            ].dropna().astype(int)
+        )
+    )
+else:
+    still_missing = sorted(TARGET_YEARS)
+
+if still_missing:
+    print("\nStill missing spreadsheets for:", still_missing)
+```
+
+#### Clean Pernambuco ICMS-E Data (2013–2025)
+
+**Overview:**
+
+1. Fetch and cache the official IBGE Pernambuco municipality list (UF = 26) to attach 7-digit `code_muni` identifiers.
+2. Parse visible semester sheets (`1º SEMESTRE`, `2º SEMESTRE`) from each 2013–2025 TCE-PE workbook, converting Brazilian currency strings (`R$ 125.577,57`) to floats and translating component headers (`conservation_units_brl`, `solid_waste_brl`).
+3. Guard against layout quirks across years: stop column scanning at cumulative total columns (e.g., 2016 `TOTAL ACUMULADO`) and skip—rather than break on—alphabetically sorted state summary rows (e.g., 2022 `PERNAMBUCO`).
+4. Standardize historical TCE-PE spelling variants to official IBGE names, aggregate monthly transfers to an annual panel, export both CSVs to `data/clean/`, and print a year-by-year coverage audit.
+
+```{python}
+#| label: pe-clean
+
+import numbers
+import re
+import unicodedata
+from pathlib import Path
+
+import openpyxl
+import pandas as pd
+import requests
+
+# Configuration
+RAW_DIR = Path("data/raw/pe_icms_e")
+CLEAN_DIR = Path("data/clean")
+CLEAN_DIR.mkdir(parents=True, exist_ok=True)
+
+YEAR_PREFIX_RE = re.compile(r"^(201[3-9]|202[0-5])__")
+SKIP_PATTERNS = ("comparativo", "ebook", "livro", "unknown__")
+
+MONTH_MAP = {
+    "JANEIRO": 1, "FEVEREIRO": 2, "MARCO": 3, "MARÇO": 3, "ABRIL": 4,
+    "MAIO": 5, "JUNHO": 6, "JULHO": 7, "AGOSTO": 8, "SETEMBRO": 9,
+    "OUTUBRO": 10, "NOVEMBRO": 11, "DEZEMBRO": 12,
+}
+
+# Standardize historical TCE-PE spelling variants to canonical IBGE ASCII names
+PE_ALIASES = {
+    "AMARAGI": "AMARAJI",
+    "ARASSOIABA": "ARACOIABA",
+    "BELEM DE SAO FRANCISCO": "BELEM DO SAO FRANCISCO",
+    "CABO": "CABO DE SANTO AGOSTINHO",
+    "IGUARACI": "IGUARACY",
+    "ITAMARACA": "ILHA DE ITAMARACA",
+    "JABOATAO": "JABOATAO DOS GUARARAPES",
+    "LAGOA DO ITAENGA": "LAGOA DE ITAENGA",
+    "SAO CAETANO": "SAO CAITANO",
+    "STA CRUZ DA BAIXA VERDE": "SANTA CRUZ DA BAIXA VERDE",
+    "VERTENTES DO LERIO": "VERTENTE DO LERIO",
+}
+
+
+def norm_text(s: str) -> str:
+    """Strip diacritics and normalize whitespace to uppercase ASCII."""
+    s = unicodedata.normalize("NFKD", str(s))
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    return " ".join(s.upper().split())
+
+
+def is_summary_row(label: str) -> bool:
+    """Detect state totals/subtotals even with spaced letters ('T O T A I S :')."""
+    n = norm_text(label)
+    compact = re.sub(r"[^A-Z]", "", n)
+    if compact in {"PERNAMBUCO", "TOTAL", "TOTAIS", "TOTALGERAL", "SUBTOTAL"}:
+        return True
+    return n.startswith(("TOTAL", "TOTAIS", "SUB-TOTAL", "SUBTOTAL", "FONTE:", "NOTA:", "OBS"))
+
+
+def standardize_municipality(name: str) -> str:
+    """Map raw TCE-PE municipality name to canonical ASCII key."""
+    n = norm_text(name)
+    return PE_ALIASES.get(n, n)
+
+
+def parse_brl(val) -> float | None:
+    """Convert Brazilian currency strings ('R$ 125.577,57') or numbers to float."""
+    if pd.isna(val):
+        return None
+    if isinstance(val, numbers.Real) and not isinstance(val, bool):
+        return float(val)
+    s = str(val).strip()
+    if not s or s in {"-", "—"}:
+        return None
+    s = s.replace("R$", "").replace(" ", "")
+    if "," in s:
+        s = s.replace(".", "").replace(",", ".")
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def classify_component(header: str) -> str | None:
+    """Translate Portuguese ICMS-E component headers to English."""
+    h = str(header).strip().lower()
+    if "conserva" in h:
+        return "conservation_units"
+    if "resíd" in h or "resid" in h:
+        return "solid_waste"
+    return None
+
+
+def extract_year(df_raw: pd.DataFrame, filepath: Path) -> int:
+    """Detect reporting year from top sheet rows or filename."""
+    for r in range(min(5, len(df_raw))):
+        for val in df_raw.iloc[r].dropna():
+            m = re.search(r"(?<!\d)(20\d{2})(?!\d)", str(val))
+            if m:
+                return int(m.group(1))
+    m = re.search(r"(?<!\d)(20\d{2})(?!\d)", filepath.name)
+    if m:
+        return int(m.group(1))
+    raise ValueError(f"Could not detect year in {filepath.name}")
+
+
+# 1. Fetch & cache official IBGE Pernambuco localities (UF = 26; 184 munis + Fernando de Noronha)
+def get_ibge_pe_municipalities() -> pd.DataFrame:
+    cache_path = RAW_DIR / "ibge_pe_municipalities.csv"
+    if cache_path.exists():
+        return pd.read_csv(cache_path, dtype={"code_muni": str})
+    url = "https://servicodados.ibge.gov.br/api/v1/localidades/estados/26/municipios"
+    r = requests.get(url, timeout=30)
+    r.raise_for_status()
+    rows = [
+        {
+            "code_muni": str(m["id"]),
+            "municipality_ibge": m["nome"],
+            "muni_key": norm_text(m["nome"]),
+        }
+        for m in r.json()
+    ]
+    df = pd.DataFrame(rows).sort_values("code_muni").reset_index(drop=True)
+    df.to_csv(cache_path, index=False)
+    return df
+
+
+# 2. Parse a single TCE-PE workbook into monthly transfers and semester indices
+def clean_tcepe_workbook(filepath: str | Path) -> tuple[pd.DataFrame, pd.DataFrame]:
+    filepath = Path(filepath)
+
+    if filepath.suffix.lower() == ".xlsx":
+        wb = openpyxl.load_workbook(filepath, read_only=True)
+        visible_sheets = [s.title for s in wb.worksheets if s.sheet_state == "visible"]
+        wb.close()
+    else:
+        with pd.ExcelFile(filepath) as xl:
+            visible_sheets = xl.sheet_names
+
+    semester_sheets = [s for s in visible_sheets if "semestre" in s.lower()] or visible_sheets[:2]
+    monthly_records = []
+    index_records = []
+
+    with pd.ExcelFile(filepath) as xl:
+        for sheet in semester_sheets:
+            df = pd.read_excel(xl, sheet_name=sheet, header=None)
+            if df.empty:
+                continue
+            year = extract_year(df, filepath)
+
+            # Locate table header row ('MUNICÍPIOS')
+            muni_row_idx = None
+            for idx, val in df[0].items():
+                if isinstance(val, str) and norm_text(val) in {"MUNICIPIOS", "MUNICIPIO"}:
+                    muni_row_idx = idx
+                    break
+            if muni_row_idx is None or muni_row_idx == 0:
+                continue
+
+            month_row = df.iloc[muni_row_idx - 1]
+            sub_row = df.iloc[muni_row_idx]
+
+            # Map columns; stop once a post-month summary header (e.g., TOTAL ACUMULADO) appears
+            current_month = None
+            seen_month = False
+            col_meta = {}
+            for c in range(1, df.shape[1]):
+                m_val = month_row.iloc[c]
+                if pd.notna(m_val):
+                    m_str = str(m_val).strip().upper()
+                    if m_str in MONTH_MAP:
+                        current_month = MONTH_MAP[m_str]
+                        seen_month = True
+                    elif seen_month:
+                        break
+                comp = classify_component(sub_row.iloc[c]) if pd.notna(sub_row.iloc[c]) else None
+                if comp is not None:
+                    if current_month is None:
+                        col_meta[c] = ("index", comp)
+                    else:
+                        col_meta[c] = ("payment", current_month, comp)
+
+            payment_months = sorted({m[1] for m in col_meta.values() if m[0] == "payment"})
+            sheet_semester = (
+                (1 if payment_months[0] <= 6 else 2)
+                if payment_months
+                else (1 if re.search(r"1\s*[º°o]?\s*sem", sheet.lower()) else 2)
+            )
+
+            # Skip (continue, never break) summary rows in case PERNAMBUCO is sorted mid-table
+            for _, row in df.iloc[muni_row_idx + 1 :].iterrows():
+                muni = row.iloc[0]
+                if pd.isna(muni):
+                    continue
+                muni_raw = str(muni).strip()
+                if not muni_raw or is_summary_row(muni_raw):
+                    continue
+
+                month_buckets = {}
+                for c, meta in col_meta.items():
+                    if meta[0] == "payment":
+                        _, month_num, comp = meta
+                        month_buckets.setdefault(month_num, {})[f"{comp}_brl"] = parse_brl(row.iloc[c])
+
+                # Skip non-data footnote rows that have no numeric payments
+                if not any(v is not None for vals in month_buckets.values() for v in vals.values()):
+                    continue
+
+                muni_key = standardize_municipality(muni_raw)
+
+                idx_entry = {"year": year, "semester": sheet_semester, "muni_key": muni_key}
+                has_idx = False
+                for c, meta in col_meta.items():
+                    if meta[0] == "index":
+                        idx_entry[f"{meta[1]}_index"] = parse_brl(row.iloc[c])
+                        has_idx = True
+                if has_idx:
+                    index_records.append(idx_entry)
+
+                for month_num, vals in month_buckets.items():
+                    uc = vals.get("conservation_units_brl")
+                    sw = vals.get("solid_waste_brl")
+                    monthly_records.append({
+                        "year": year,
+                        "semester": 1 if month_num <= 6 else 2,
+                        "month": month_num,
+                        "muni_key": muni_key,
+                        "conservation_units_brl": uc,
+                        "solid_waste_brl": sw,
+                        "total_icms_e_brl": (uc or 0.0) + (sw or 0.0),
+                    })
+
+    monthly_df = (
+        pd.DataFrame(monthly_records).sort_values(["year", "month", "muni_key"]).reset_index(drop=True)
+        if monthly_records else pd.DataFrame()
+    )
+    indices_df = (
+        pd.DataFrame(index_records).sort_values(["year", "semester", "muni_key"]).reset_index(drop=True)
+        if index_records else pd.DataFrame()
+    )
+    return monthly_df, indices_df
+
+
+# 3. Batch clean all 2013–2025 spreadsheets
+ibge_pe = get_ibge_pe_municipalities()
+all_monthly = []
+failed = []
+
+for f in sorted(RAW_DIR.glob("*.xls*")):
+    fname_lower = f.name.lower()
+    if not YEAR_PREFIX_RE.match(f.name) or any(p in fname_lower for p in SKIP_PATTERNS):
+        print(f"Skipping non-target file: {f.name}")
+        continue
+    try:
+        m_df, _ = clean_tcepe_workbook(f)
+        if m_df.empty:
+            failed.append((f.name, "parsed 0 rows (check sheet layout)"))
+            continue
+        m_df["source_file"] = f.name
+        all_monthly.append(m_df)
+    except Exception as e:
+        failed.append((f.name, str(e)))
+
+# 4. Attach IBGE codes, aggregate to annual, export CSVs, and run audit
+if not all_monthly:
+    print("No files parsed successfully. Skipping export.")
+else:
+    pe_monthly = (
+        pd.concat(all_monthly, ignore_index=True)
+        .drop_duplicates(subset=["year", "month", "muni_key"], keep="last")
+        .merge(ibge_pe[["muni_key", "code_muni", "municipality_ibge"]], on="muni_key", how="left")
+        .sort_values(["year", "month", "code_muni", "muni_key"])
+        .reset_index(drop=True)
+    )
+
+    unmatched_pe = sorted(pe_monthly.loc[pe_monthly["code_muni"].isna(), "muni_key"].unique())
+    if unmatched_pe:
+        print(f"WARNING — Unmatched PE municipalities ({len(unmatched_pe)}): {unmatched_pe}")
+
+    pe_annual = (
+        pe_monthly.groupby(["year", "code_muni", "municipality_ibge"], as_index=False, dropna=False)
+        .agg(
+            months_covered=("month", "nunique"),
+            conservation_units_brl=("conservation_units_brl", "sum"),
+            solid_waste_brl=("solid_waste_brl", "sum"),
+            total_icms_e_brl=("total_icms_e_brl", "sum"),
+        )
+    )
+    pe_annual["received_icms_e"] = (pe_annual["total_icms_e_brl"] > 0).astype(int)
+
+    pe_monthly.drop(columns=["muni_key"]).to_csv(
+        CLEAN_DIR / "pe_icms_e_monthly_2013_2025.csv", index=False
+    )
+    pe_annual.to_csv(CLEAN_DIR / "pe_icms_e_annual_2013_2025.csv", index=False)
+
+    audit = (
+        pe_monthly.groupby("year", as_index=False)
+        .agg(
+            rows=("muni_key", "size"),
+            months=("month", "nunique"),
+            munis=("code_muni", "nunique"),
+            uc_M=("conservation_units_brl", lambda s: round(s.sum() / 1e6, 2)),
+            sw_M=("solid_waste_brl", lambda s: round(s.sum() / 1e6, 2)),
+            total_M=("total_icms_e_brl", lambda s: round(s.sum() / 1e6, 2)),
+        )
+    )
+    print("\n=== YEAR-BY-YEAR AUDIT (PERNAMBUCO ICMS-E, 2013–2025) ===")
+    print(audit.to_string(index=False))
+
+if failed:
+    print("\nFiles needing manual inspection:")
+    for name, err in failed:
+        print(f"  - {name}: {err}")
+```
+
+---
+
+### Paraná (PR)
+
+**Data Sources:**
+
+* **Instituto Água e Terra (IAT-PR) — *ICMS Ecológico por Biodiversidade (Por Município)* (1997–2014 archive and 2015–2026 annual PDFs):**
+  * **License:** No explicit Creative Commons/SPDX license badge is stated on the page; published as public state fiscal/environmental transparency data under Brazil's Access to Information Law (*Lei nº 12.527/2011*) and Paraná State Law No. 16,595/2010 (free public and academic reuse with attribution).
+  * **APA Citation:** Instituto Água e Terra. (1997–2026). *ICMS Ecológico por biodiversidade: Repasses financeiros por município (1997–2026)* [Data set]. Governo do Estado do Paraná. https://www.iat.pr.gov.br/Pagina/ICMS-Ecologico
+* **Instituto Brasileiro de Geografia e Estatística (IBGE) — Localidades API (UF 41):**
+  * **License:** Public Brazilian government open data under the Access to Information Law (*Lei nº 12.527/2011*) and National Open Data Policy (*Decreto nº 8.777/2016*); free public and academic reuse with attribution.
+  * **APA Citation:** Instituto Brasileiro de Geografia e Estatística. (n.d.). *API de Localidades: Municípios do Paraná (UF 41)* [Data set]. https://servicodados.ibge.gov.br/api/v1/localidades/estados/41/municipios
+
+#### Download IAT-PR Biodiversity Transfers (1997–2026)
+
+**Overview:**
+
+1. Walk the IAT-PR ICMS-E webpage DOM in document order to track section/subsection headings and isolate links under *ICMS Ecológico por Biodiversidade -> Por Município* (2015–2026) plus the 1997–2014 compressed archive.
+2. Download all discovered files to `data/raw/pr_icms_e/` (skipping cached files unless `FORCE_DOWNLOAD = True`), verifying true file extensions via magic bytes.
+3. Unpack the 1997–2014 `.zip` archive into `data/raw/pr_icms_e/archive_1997_2014/` and print a download manifest.
+
+```{python}
+#| label: pr-download
+
+import re
+import time
+import zipfile
+from collections import Counter
+from pathlib import Path
+from urllib.parse import unquote, urljoin, urlparse
+
+import pandas as pd
+import requests
+from bs4 import BeautifulSoup, NavigableString
+
+# Configuration
+BASE_URL = "https://www.iat.pr.gov.br/Pagina/ICMS-Ecologico"
+TARGET_YEARS = set(range(2015, 2027))
+RAW_DIR = Path("data/raw/pr_icms_e")
+ARCHIVE_DIR = RAW_DIR / "archive_1997_2014"
+RAW_DIR.mkdir(parents=True, exist_ok=True)
+FORCE_DOWNLOAD = False
+
+session = requests.Session()
+session.headers.update({
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+    )
+})
+
+
+def sniff_extension(data: bytes, fallback_ext: str = ".bin") -> str:
+    """Detect actual file type from leading magic bytes."""
+    head = data[:16]
+    if head.startswith(b"%PDF"):
+        return ".pdf"
+    if head.startswith(b"PK\x03\x04"):
+        return ".zip"
+    if head.startswith(b"Rar!"):
+        return ".rar"
+    if head.startswith(b"7z\xbc\xaf\x27\x1c"):
+        return ".7z"
+    if head.startswith(b"\xd0\xcf\x11\xe0"):
+        return ".xls"
+    if head.lstrip().lower().startswith((b"<!doc", b"<html")):
+        return ".html_error"
+    return fallback_ext
+
+
+# 1. Fetch page and walk DOM in order to track section/subsection context
+resp = session.get(BASE_URL, timeout=30)
+resp.raise_for_status()
+soup = BeautifulSoup(resp.text, "html.parser")
+
+section = "other"
+subsection = "other"
+targets: list[dict] = []
+seen_urls: set[str] = set()
+
+for node in soup.descendants:
+    if isinstance(node, NavigableString):
+        txt = " ".join(str(node).split()).lower()
+        if not txt:
+            continue
+        if "icms ecológico por biodiversidade" in txt:
+            section, subsection = "biodiversidade", "other"
+        elif "icms ecológico por manancial" in txt:
+            section, subsection = "manancial", "other"
+        elif "fatores ambientais definitivos" in txt:
+            section, subsection = "fatores", "other"
+        elif "por município" in txt or "por municipio" in txt:
+            subsection = "por_municipio"
+        elif "por unidade de conservação" in txt or "por unidade de conservacao" in txt:
+            subsection = "por_uc"
+        elif "memória de cálculo" in txt or "memoria de calculo" in txt:
+            if "anos anteriores" not in txt:
+                subsection = "memoria_calculo"
+        elif "anos anteriores" in txt:
+            subsection = "anos_anteriores"
+        elif "simulador" in txt:
+            subsection = "simulador"
+
+    elif getattr(node, "name", None) == "a" and node.get("href"):
+        full_url = urljoin(BASE_URL, node["href"].strip())
+        if full_url in seen_urls:
+            continue
+        link_text = " ".join(node.get_text(" ", strip=True).split())
+        combined = f"{link_text} {unquote(full_url)}".lower()
+
+        # Target A: 1997–2014 compressed archive
+        if "1997" in combined and "2014" in combined:
+            seen_urls.add(full_url)
+            targets.append({
+                "label": "1997_2014_archive",
+                "year": "1997-2014",
+                "url": full_url,
+            })
+            continue
+
+        # Target B: Biodiversity -> Por Município (2015–2026)
+        if section == "biodiversidade" and subsection == "por_municipio":
+            years_found = [
+                int(y) for y in re.findall(r"\b(20\d{2})\b", f"{link_text} {unquote(full_url)}")
+            ]
+            valid_years = [y for y in years_found if y in TARGET_YEARS]
+            if valid_years:
+                seen_urls.add(full_url)
+                yr_label = (
+                    str(valid_years[0])
+                    if len(set(valid_years)) == 1
+                    else f"{min(valid_years)}_{max(valid_years)}"
+                )
+                targets.append({"label": yr_label, "year": yr_label, "url": full_url})
+
+print(f"Discovered {len(targets)} target links.")
+
+# 2. Download all discovered files
+manifest = []
+for item in targets:
+    url = item["url"]
+    raw_name = Path(unquote(urlparse(url).path)).name or item["label"]
+    safe_stem = re.sub(r"[^\w\-.() ]+", "_", Path(raw_name).stem)
+    fallback_ext = Path(raw_name).suffix.lower() or ".bin"
+
+    cached = list(RAW_DIR.glob(f"{item['label']}__{safe_stem}.*"))
+    if cached and not FORCE_DOWNLOAD:
+        dest = cached[0]
+        manifest.append({
+            "year": item["year"],
+            "file": dest.name,
+            "ext": dest.suffix,
+            "size_kb": round(dest.stat().st_size / 1024, 1),
+            "status": "cached",
+        })
+        continue
+
+    try:
+        time.sleep(0.5)
+        r = session.get(url, timeout=90)
+        r.raise_for_status()
+        ext = sniff_extension(r.content, fallback_ext)
+        dest = RAW_DIR / f"{item['label']}__{safe_stem}{ext}"
+
+        if ext == ".html_error":
+            status = "error: returned HTML"
+        else:
+            dest.write_bytes(r.content)
+            status = "downloaded"
+
+        manifest.append({
+            "year": item["year"],
+            "file": dest.name,
+            "ext": ext,
+            "size_kb": round(len(r.content) / 1024, 1),
+            "status": status,
+        })
+    except requests.RequestException as e:
+        manifest.append({
+            "year": item["year"], "file": None, "ext": None,
+            "size_kb": None, "status": f"error: {e}",
+        })
+
+manifest_df = pd.DataFrame(manifest)
+print("\n=== DOWNLOAD MANIFEST (PARANÁ) ===")
+if not manifest_df.empty:
+    print(manifest_df.to_string(index=False))
+
+# 3. Unpack 1997–2014 archive if it is a .zip
+archive_files = sorted(RAW_DIR.glob("1997_2014_archive__*"))
+if archive_files:
+    arch = archive_files[0]
+    if arch.suffix.lower() == ".zip":
+        ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(arch, "r") as zf:
+            zf.extractall(ARCHIVE_DIR)
+        unpacked = sorted(p for p in ARCHIVE_DIR.rglob("*") if p.is_file())
+        print(f"\nUnpacked {len(unpacked)} archive files:", dict(Counter(p.suffix.lower() for p in unpacked)))
+    else:
+        print(f"\nArchive is {arch.suffix} ({arch.name}); extract manually into {ARCHIVE_DIR}.")
+```
+
+#### Clean Paraná Biodiversity ICMS-E Data (1997–2026)
+
+**Overview:**
+
+1. Fetch and cache the official 399 IBGE Paraná municipalities (UF = 41).
+2. Parse 1997–2011 ASCII-box PDFs with `pypdfium2` (fast C++ text extraction) and 2012–2026 tabular PDFs with `pdfplumber`, cross-checking monthly sums against annual totals.
+3. Standardize historical spelling variants and municipal renamings (e.g., *Vila Alta* -> *Alto Paraíso*), pad to a balanced 399-municipality x 30-year panel with `0.0` for non-recipients, save to `data/clean/pr_icms_e_annual_1997_2026.csv`, and print a coverage audit.
+
+```{python}
+#| label: pr-clean
+
+import re
+import time
+import unicodedata
+from pathlib import Path
+
+import pandas as pd
+import pdfplumber
+import pypdfium2 as pdfium
+import requests
+
+# Configuration
+RAW_DIR = Path("data/raw/pr_icms_e")
+ARCHIVE_DIR = RAW_DIR / "archive_1997_2014"
+CLEAN_DIR = Path("data/clean")
+CLEAN_DIR.mkdir(parents=True, exist_ok=True)
+
+# Historical IAT-PR spelling variants and municipal name changes -> IBGE ASCII names
+PR_ALIASES = {
+    "BELAVISTA DO PARAISO": "BELA VISTA DO PARAISO",
+    "DIAMANTE D OESTE": "DIAMANTE D'OESTE",
+    "DIAMANTE DO OESTE": "DIAMANTE D'OESTE",
+    "ITAPEJARA D OESTE": "ITAPEJARA D'OESTE",
+    "ITAPEJARA DO OESTE": "ITAPEJARA D'OESTE",
+    "PEROLA D OESTE": "PEROLA D'OESTE",
+    "PEROLA DO OESTE": "PEROLA D'OESTE",
+    "RANCHO ALEGRE D OESTE": "RANCHO ALEGRE D'OESTE",
+    "RANCHO ALEGRE DO OESTE": "RANCHO ALEGRE D'OESTE",
+    "SANTA CRUZ DO MONTE CASTELO": "SANTA CRUZ DE MONTE CASTELO",
+    "SANTA IZABEL DO IVAI": "SANTA ISABEL DO IVAI",
+    "SANTA IZABEL DO OESTE": "SANTA ISABEL DO OESTE",
+    "SANTA TEREZINHA DO ITAIPU": "SANTA TEREZINHA DE ITAIPU",
+    "SAO JERONIMO DA": "SAO JERONIMO DA SERRA",
+    "SAO JORGE D OESTE": "SAO JORGE D'OESTE",
+    "SAO JORGE DO OESTE": "SAO JORGE D'OESTE",
+    "VILA ALTA": "ALTO PARAISO",
+}
+
+SUMMARY_WORDS = {"TOTAL", "TOTAIS", "PARANA", "TOTAL GERAL", "MUNICIPIO", "MUNICIPIOS"}
+
+MUNI_RE = re.compile(r"Municipio\s*:\s*(.+?)\s+Area do municipio", re.IGNORECASE)
+MONTHS_RE = re.compile(r"ate o m.s de\s*:\s*(\d{1,2})", re.IGNORECASE)
+TOTAL_RE = re.compile(
+    r"TOTAL DE RECURSOS FINANCEIROS REPASSADOS AO MUNICIPIO[^0-9]*([\d.,]+)", re.IGNORECASE
+)
+
+
+def strip_accents(s: str) -> str:
+    """Remove Unicode combining marks."""
+    return "".join(
+        ch for ch in unicodedata.normalize("NFKD", str(s)) if not unicodedata.combining(ch)
+    )
+
+
+def norm_muni(s: str) -> str:
+    """Normalize municipality name to uppercase ASCII and apply alias map."""
+    s = strip_accents(s).upper().replace("-", " ")
+    s = re.sub(r"[^A-Z0-9' ]+", " ", s)
+    s = " ".join(s.split())
+    return PR_ALIASES.get(s, s)
+
+
+def parse_num(val) -> float | None:
+    """Parse Brazilian-formatted currency/number string into float."""
+    if val is None:
+        return None
+    s = str(val).strip().replace("R$", "").replace(" ", "")
+    if not s or s in {"-", "—"}:
+        return None
+    if "," in s:
+        s = s.replace(".", "").replace(",", ".")
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+# 1. Fetch & cache official 399 IBGE Paraná municipalities (UF = 41)
+def get_ibge_pr_municipalities() -> pd.DataFrame:
+    cache_path = RAW_DIR / "ibge_pr_municipalities.csv"
+    if cache_path.exists():
+        return pd.read_csv(cache_path, dtype={"code_muni": str})
+    url = "https://servicodados.ibge.gov.br/api/v1/localidades/estados/41/municipios"
+    r = requests.get(url, timeout=30)
+    r.raise_for_status()
+    rows = [
+        {"code_muni": str(m["id"]), "municipality_ibge": m["nome"], "muni_key": norm_muni(m["nome"])}
+        for m in r.json()
+    ]
+    df = pd.DataFrame(rows).sort_values("code_muni").reset_index(drop=True)
+    assert len(df) == 399, f"Expected 399 PR municipalities, got {len(df)}"
+    df.to_csv(cache_path, index=False)
+    return df
+
+
+# 2. Parsers for legacy ASCII-box PDFs (1997–2011) and tabular PDFs (2012–2026)
+def parse_ascii_pdf(pdf_path: Path, year: int) -> pd.DataFrame:
+    """Extract annual biodiversity totals from 1997–2011 ASCII-box reports."""
+    records = []
+    current_muni = None
+    current_months = 12
+
+    doc = pdfium.PdfDocument(str(pdf_path))
+    try:
+        for i in range(len(doc)):
+            page = doc[i]
+            textpage = page.get_textpage()
+            # Strip accents so accented 2011 headers match the same regexes
+            txt = strip_accents((textpage.get_text_range() or "").replace("\r\n", "\n"))
+            textpage.close()
+            page.close()
+
+            m_muni = MUNI_RE.search(txt)
+            if m_muni:
+                current_muni = m_muni.group(1).strip()
+            m_mo = MONTHS_RE.search(txt)
+            if m_mo:
+                current_months = int(m_mo.group(1))
+            m_tot = TOTAL_RE.search(txt)
+            if m_tot and current_muni:
+                val = parse_num(m_tot.group(1))
+                if val is not None:
+                    records.append({
+                        "year": year,
+                        "muni_key": norm_muni(current_muni),
+                        "biodiversity_brl": val,
+                        "months_covered": current_months,
+                        "source_format": "ascii_box",
+                        "source_file": pdf_path.name,
+                    })
+                current_muni = None
+    finally:
+        doc.close()
+
+    return pd.DataFrame(records)
+
+
+def pick_annual_total(nums: list[float], year: int) -> tuple[float | None, int | None]:
+    """Identify the annual total column by reconciling against the sum of monthly columns."""
+    # 2012–2013 layout: [jul, ago, set, out, nov, dez, Ano YYYY, Índice, Relação]
+    if year in (2012, 2013) and len(nums) >= 9:
+        return nums[-3], 12
+
+    n = len(nums)
+    for k_months in (12, 11):
+        for tot_idx in (n - 1, n - 2):
+            start_idx = tot_idx - k_months
+            if start_idx >= 0 and tot_idx >= 0:
+                monthly_sum = sum(nums[start_idx:tot_idx])
+                cand = nums[tot_idx]
+                if abs(monthly_sum - cand) <= max(1.50, 0.002 * max(abs(cand), 1.0)):
+                    return cand, k_months
+    return None, None
+
+
+def parse_tabular_pdf(pdf_path: Path, year: int) -> pd.DataFrame:
+    """Extract annual biodiversity totals from 2012–2026 tabular PDFs."""
+    records = []
+    min_cells = 10 if year in (2012, 2013) else 12
+    min_nums = 9 if year in (2012, 2013) else 12
+
+    with pdfplumber.open(pdf_path) as pdf:
+        for page in pdf.pages:
+            for table in page.extract_tables() or []:
+                for row in table:
+                    cells = [" ".join(str(c).split()) for c in row if c not in (None, "")]
+                    if len(cells) < min_cells:
+                        continue
+                    if re.fullmatch(r"\d+", cells[0]):
+                        muni_raw, val_cells = cells[1], cells[2:]
+                    else:
+                        muni_raw, val_cells = cells[0], cells[1:]
+
+                    muni_norm = norm_muni(muni_raw)
+                    if (
+                        not muni_norm
+                        or not re.search(r"[A-Z]", muni_norm)
+                        or muni_norm in SUMMARY_WORDS
+                        or muni_norm.startswith(("TOTAL", "FONTE", "OBS"))
+                    ):
+                        continue
+
+                    nums = [x for x in (parse_num(c) for c in val_cells) if x is not None]
+                    if len(nums) < min_nums:
+                        continue
+
+                    total_brl, k_months = pick_annual_total(nums, year)
+                    if total_brl is None:
+                        continue
+
+                    records.append({
+                        "year": year,
+                        "muni_key": muni_norm,
+                        "biodiversity_brl": total_brl,
+                        "months_covered": k_months,
+                        "source_format": "tabular",
+                        "source_file": pdf_path.name,
+                    })
+
+    return pd.DataFrame(records)
+
+
+# 3. Collect and parse all 30 annual PDFs (1997–2026)
+pdf_jobs: list[tuple[int, Path]] = []
+for p in sorted(ARCHIVE_DIR.glob("*.pdf")):
+    m = re.search(r"(199\d|200\d|201[0-4])", p.name)
+    if m:
+        pdf_jobs.append((int(m.group(1)), p))
+
+for p in sorted(RAW_DIR.glob("*.pdf")):
+    stem_after = p.name.split("__", 1)[-1]
+    m = re.search(r"(201[5-9]|202[0-6])", stem_after)
+    if m:
+        pdf_jobs.append((int(m.group(1)), p))
+
+pdf_jobs.sort(key=lambda x: x[0])
+print(f"Found {len(pdf_jobs)} annual PDFs: {pdf_jobs[0][0]} to {pdf_jobs[-1][0]}", flush=True)
+
+t_all = time.perf_counter()
+parsed_parts = []
+for yr, path in pdf_jobs:
+    t0 = time.perf_counter()
+    df_yr = parse_ascii_pdf(path, yr) if yr <= 2011 else parse_tabular_pdf(path, yr)
+    parsed_parts.append(df_yr)
+    print(f"  {yr}: {len(df_yr):3d} rows ({time.perf_counter() - t0:.2f}s) <- {path.name}", flush=True)
+
+print(f"Total parse time: {time.perf_counter() - t_all:.1f}s", flush=True)
+
+raw_agg = (
+    pd.concat(parsed_parts, ignore_index=True)
+    .groupby(["year", "muni_key"], as_index=False)
+    .agg(
+        biodiversity_brl=("biodiversity_brl", "sum"),
+        months_covered=("months_covered", "max"),
+        source_format=("source_format", "first"),
+        source_file=("source_file", "first"),
+    )
+)
+
+# 4. Match to official 399 IBGE municipalities, pad zeros, and export
+ibge_pr = get_ibge_pr_municipalities()
+unmatched = sorted(set(raw_agg["muni_key"]) - set(ibge_pr["muni_key"]))
+if unmatched:
+    print(f"\nWARNING: {len(unmatched)} unmatched municipality names: {unmatched}")
+else:
+    print("\nAll parsed municipality names matched IBGE 399 municipalities cleanly.")
+
+all_years = sorted(raw_agg["year"].unique())
+year_meta = raw_agg.groupby("year", as_index=False).agg(
+    months_covered=("months_covered", "max"),
+    source_format=("source_format", "first"),
+)
+grid = (
+    pd.DataFrame({"year": all_years})
+    .merge(ibge_pr, how="cross")
+    .merge(year_meta, on="year", how="left")
+)
+
+pr_annual = grid.merge(
+    raw_agg[["year", "muni_key", "biodiversity_brl"]],
+    on=["year", "muni_key"],
+    how="left",
+)
+pr_annual["received_icms_e"] = pr_annual["biodiversity_brl"].notna().astype(int)
+pr_annual["biodiversity_brl"] = pr_annual["biodiversity_brl"].fillna(0.0)
+pr_annual = pr_annual[
+    ["year", "code_muni", "municipality_ibge", "biodiversity_brl",
+     "received_icms_e", "months_covered", "source_format"]
+].sort_values(["year", "code_muni"]).reset_index(drop=True)
+
+out_path = CLEAN_DIR / "pr_icms_e_annual_1997_2026.csv"
+pr_annual.to_csv(out_path, index=False)
+print(f"\nSaved {out_path} | shape={pr_annual.shape}")
+
+# 5. Year-by-year coverage audit
+audit = (
+    pr_annual.groupby("year", as_index=False)
+    .agg(
+        total_munis=("code_muni", "nunique"),
+        recipients=("received_icms_e", "sum"),
+        months=("months_covered", "max"),
+        total_M=("biodiversity_brl", lambda s: round(s.sum() / 1e6, 2)),
+        fmt=("source_format", "first"),
+    )
+)
+print("\n=== YEAR-BY-YEAR AUDIT (PARANÁ BIODIVERSITY ICMS-E, 1997–2026) ===")
+print(audit.to_string(index=False))
+```
+
+---
+
+### Minas Gerais (MG)
+
+**Data Sources:**
+
+* **Fundação João Pinheiro (FJP) — *Lei Robin Hood* Public Repositories (Transfers & Indices CSVs, 2002–2024):**
+  * **License:** No explicit Creative Commons/SPDX license file is included in the Drive repositories; published as public state open data under Brazil's Access to Information Law (*Lei nº 12.527/2011*) and Minas Gerais State Open Data Policy (*Decreto Estadual nº 48.383/2022*), permitting free public and academic reuse with attribution.
+  * **APA Citation:** Fundação João Pinheiro. (2002–2024). *Lei Robin Hood: Transferências financeiras e índices do critério Meio Ambiente (ICMS Ecológico), 2002–2024* [Data set]. Governo do Estado de Minas Gerais. https://drive.google.com/drive/folders/1F8NCFo09IHHKVQzBJ0Rct8RottP1spFD
+* **Instituto Brasileiro de Geografia e Estatística (IBGE) — Localidades API (UF 31):**
+  * **License:** Public Brazilian government open data under the Access to Information Law (*Lei nº 12.527/2011*) and National Open Data Policy (*Decreto nº 8.777/2016*); free public and academic reuse with attribution.
+  * **APA Citation:** Instituto Brasileiro de Geografia e Estatística. (n.d.). *API de Localidades: Municípios de Minas Gerais (UF 31)* [Data set]. https://servicodados.ibge.gov.br/api/v1/localidades/estados/31/municipios
+
+#### Download FJP *Lei Robin Hood* Folders (2002–2024)
+
+**Overview:**
+
+1. Download the two public FJP Google Drive folders (`indices` and `transfers`) into `data/raw/mg_icms_e/gdrive/` using `gdown` (skipping cached directories unless `FORCE_DOWNLOAD = True`).
+2. Print a complete file inventory with file sizes and check for any missing years inside the detected span.
+
+```{python}
+#| label: mg-download
+
+import inspect
+import re
+from pathlib import Path
+
+import gdown
+
+# Configuration
+FOLDERS = {
+    "indices": "19MAoQ5IQRMUJt9G7YzocxINCcS3BlPiS",
+    "transfers": "1F8NCFo09IHHKVQzBJ0Rct8RottP1spFD",
+}
+RAW_DIR = Path("data/raw/mg_icms_e/gdrive")
+FORCE_DOWNLOAD = False
+
+_dl_params = inspect.signature(gdown.download_folder).parameters
+
+for label, folder_id in FOLDERS.items():
+    sub_dir = RAW_DIR / label
+    sub_dir.mkdir(parents=True, exist_ok=True)
+    print(f"\n{'='*65}\nFOLDER: {label.upper()} ({folder_id})\n{'='*65}")
+
+    # 1. Download public folder if not already cached
+    existing_files = [p for p in sub_dir.rglob("*") if p.is_file()]
+    if FORCE_DOWNLOAD or not existing_files:
+        dl_kwargs = {"id": folder_id, "output": str(sub_dir), "quiet": False}
+        if "remaining_ok" in _dl_params:
+            dl_kwargs["remaining_ok"] = True
+        try:
+            downloaded = gdown.download_folder(**dl_kwargs)
+            print(f"Downloaded {len(downloaded) if downloaded else 0} files for {label}.")
+            if downloaded and len(downloaded) >= 50:
+                print(f"WARNING: {label} hit >=50 files (Google Drive folder download cap).")
+        except Exception as e:
+            print(f"ERROR downloading {label}: {e}")
+    else:
+        print(f"Using {len(existing_files)} cached files in {sub_dir}.")
+
+    # 2. Inventory downloaded files and check for year gaps
+    files = sorted(p for p in sub_dir.rglob("*") if p.is_file())
+    years_found: set[int] = set()
+    for f in files:
+        rel = f.relative_to(sub_dir)
+        yrs = sorted({int(y) for y in re.findall(r"(?<!\d)(199\d|20[0-2]\d)(?!\d)", str(rel))})
+        years_found.update(yrs)
+        print(f"  {str(rel):55s} | {f.stat().st_size / 1024:8.1f} KB | years={yrs}")
+
+    if years_found:
+        missing_yrs = sorted(set(range(min(years_found), max(years_found) + 1)) - years_found)
+        print(f"Year span: {min(years_found)}–{max(years_found)} | Missing: {missing_yrs or 'None'}")
+```
+
+#### Clean Minas Gerais ICMS-E Data (2002–2024)
+
+**Overview:**
+
+1. Fetch and cache the official 853 IBGE Minas Gerais municipalities (UF = 31) and construct the exact 4-digit FJP-to-7-digit IBGE code crosswalk (`code_muni[2:6]`).
+2. Parse monthly transfer CSVs (`tabela_transferencias_*.csv`), filter to the environmental criteria (`Conservation Units (A)`, `Sanitation (B)`, `Mata Seca (C)`, and `Total Environment (A+B+C)`), and aggregate to annual BRL sums.
+3. Parse monthly percentage index CSVs (`tabela_indices_*.csv`) and compute annual mean index shares.
+4. Merge transfers and indices onto a balanced 853-municipality x 23-year panel, verify that `A + B + C` reconciles with the reported total, save to `data/clean/mg_icms_e_annual_2002_2024.csv`, and print a coverage audit.
+
+```{python}
+#| label: mg-clean
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import requests
+
+# Configuration
+RAW_DIR = Path("data/raw/mg_icms_e")
+TRANSFERS_DIR = RAW_DIR / "gdrive" / "transfers"
+INDICES_DIR = RAW_DIR / "gdrive" / "indices"
+CLEAN_DIR = Path("data/clean")
+CLEAN_DIR.mkdir(parents=True, exist_ok=True)
+
+CRITERION_MAP = {
+    "Unidades de conservação (A)": "conservation_units",
+    "Saneamento (B)": "sanitation",
+    "Mata Seca (C)": "mata_seca",
+    "Meio Ambiente (A+B+C)": "total_icms_e",
+}
+
+
+# 1. Fetch & cache official 853 IBGE Minas Gerais municipalities (UF = 31)
+def get_ibge_mg_municipalities() -> pd.DataFrame:
+    cache_path = RAW_DIR / "ibge_mg_municipalities.csv"
+    if cache_path.exists():
+        return pd.read_csv(cache_path, dtype={"code_muni": str, "fjp_ibge4": int})
+    url = "https://servicodados.ibge.gov.br/api/v1/localidades/estados/31/municipios"
+    r = requests.get(url, timeout=30)
+    r.raise_for_status()
+    rows = [
+        {
+            "code_muni": str(m["id"]),
+            "fjp_ibge4": int(str(m["id"])[2:6]),
+            "municipality_ibge": m["nome"],
+        }
+        for m in r.json()
+    ]
+    df = pd.DataFrame(rows).sort_values("code_muni").reset_index(drop=True)
+    assert len(df) == 853, f"Expected 853 MG municipalities, got {len(df)}"
+    assert df["fjp_ibge4"].nunique() == 853, "Non-unique 4-digit IBGE codes!"
+    df.to_csv(cache_path, index=False)
+    return df
+
+
+ibge_mg = get_ibge_mg_municipalities()
+ibge_lookup = ibge_mg.set_index("fjp_ibge4")["code_muni"].to_dict()
+
+# 2. Parse & aggregate monthly BRL transfers -> annual sums
+transfer_frames = []
+unmatched_transfer_codes = set()
+
+for p in sorted(TRANSFERS_DIR.glob("tabela_transferencias_*.csv")):
+    df = pd.read_csv(
+        p, sep=";", encoding="utf-8-sig",
+        usecols=["ano", "mes", "codibge", "criterio", "valor"],
+    )
+    df = df[df["criterio"].isin(CRITERION_MAP)].copy()
+    df["comp"] = df["criterio"].map(CRITERION_MAP)
+    df["code_muni"] = df["codibge"].astype(int).map(ibge_lookup)
+
+    bad = df.loc[df["code_muni"].isna(), "codibge"].unique()
+    if len(bad):
+        unmatched_transfer_codes.update(bad.tolist())
+        df = df.dropna(subset=["code_muni"])
+
+    df["valor"] = pd.to_numeric(df["valor"], errors="coerce").fillna(0.0)
+
+    piv = (
+        df.pivot_table(
+            index=["ano", "mes", "code_muni"],
+            columns="comp", values="valor", aggfunc="sum", fill_value=0.0,
+        )
+        .reset_index()
+    )
+    for col in CRITERION_MAP.values():
+        if col not in piv.columns:
+            piv[col] = 0.0
+
+    ann = (
+        piv.groupby(["ano", "code_muni"], as_index=False)
+        .agg(
+            months_covered=("mes", "nunique"),
+            conservation_units_brl=("conservation_units", "sum"),
+            sanitation_brl=("sanitation", "sum"),
+            mata_seca_brl=("mata_seca", "sum"),
+            total_icms_e_brl=("total_icms_e", "sum"),
+        )
+        .rename(columns={"ano": "year"})
+    )
+    transfer_frames.append(ann)
+
+transfers_ann = pd.concat(transfer_frames, ignore_index=True)
+
+# 3. Parse & aggregate monthly percentage indices -> annual means
+index_frames = []
+unmatched_index_codes = set()
+
+for p in sorted(INDICES_DIR.glob("tabela_indices_*.csv")):
+    df = pd.read_csv(
+        p, sep=";", encoding="utf-8-sig",
+        usecols=["ano", "mes", "ibge", "criterio", "percentual"],
+    )
+    df = df[df["criterio"].isin(CRITERION_MAP)].copy()
+    df["comp"] = df["criterio"].map(CRITERION_MAP)
+    df["code_muni"] = df["ibge"].astype(int).map(ibge_lookup)
+
+    bad = df.loc[df["code_muni"].isna(), "ibge"].unique()
+    if len(bad):
+        unmatched_index_codes.update(bad.tolist())
+        df = df.dropna(subset=["code_muni"])
+
+    df["percentual"] = pd.to_numeric(df["percentual"], errors="coerce")
+
+    piv = (
+        df.pivot_table(
+            index=["ano", "mes", "code_muni"],
+            columns="comp", values="percentual", aggfunc="mean",
+        )
+        .reset_index()
+    )
+    for col in CRITERION_MAP.values():
+        if col not in piv.columns:
+            piv[col] = np.nan
+
+    ann = (
+        piv.groupby(["ano", "code_muni"], as_index=False)
+        .agg(
+            index_months_covered=("mes", "nunique"),
+            conservation_units_idx=("conservation_units", "mean"),
+            sanitation_idx=("sanitation", "mean"),
+            mata_seca_idx=("mata_seca", "mean"),
+            total_icms_e_idx=("total_icms_e", "mean"),
+        )
+        .rename(columns={"ano": "year"})
+    )
+    index_frames.append(ann)
+
+indices_ann = pd.concat(index_frames, ignore_index=True)
+
+# 4. Pad to balanced 2002–2024 x 853 municipality grid and export
+years = sorted(transfers_ann["year"].unique())
+grid = pd.MultiIndex.from_product(
+    [years, ibge_mg["code_muni"].tolist()], names=["year", "code_muni"]
+).to_frame(index=False)
+
+mg_annual = (
+    grid
+    .merge(ibge_mg[["code_muni", "municipality_ibge"]], on="code_muni", how="left")
+    .merge(transfers_ann, on=["year", "code_muni"], how="left")
+    .merge(indices_ann, on=["year", "code_muni"], how="left")
+)
+
+mg_annual["total_icms_e_brl"] = mg_annual["total_icms_e_brl"].fillna(0.0)
+for col in ("conservation_units_brl", "sanitation_brl", "mata_seca_brl"):
+    mg_annual.loc[mg_annual["year"] >= 2006, col] = mg_annual.loc[mg_annual["year"] >= 2006, col].fillna(0.0)
+    mg_annual.loc[mg_annual["year"] <= 2005, col] = np.nan
+
+mg_annual["months_covered"] = mg_annual["months_covered"].fillna(0).astype(int)
+mg_annual["index_months_covered"] = mg_annual["index_months_covered"].fillna(0).astype(int)
+mg_annual["received_icms_e"] = (mg_annual["total_icms_e_brl"] > 0).astype(int)
+mg_annual["sum_abc_diff"] = (
+    mg_annual["conservation_units_brl"]
+    + mg_annual["sanitation_brl"]
+    + mg_annual["mata_seca_brl"]
+    - mg_annual["total_icms_e_brl"]
+).abs()
+
+out_path = CLEAN_DIR / "mg_icms_e_annual_2002_2024.csv"
+mg_annual.drop(columns=["sum_abc_diff"]).to_csv(out_path, index=False)
+
+out_path = CLEAN_DIR / "mg_icms_e_annual_2002_2024.csv"
+mg_annual.drop(columns=["sum_abc_diff"]).to_csv(out_path, index=False)
+print(f"Saved: {out_path} | shape={mg_annual.shape}")
+print(f"Unmatched codes -> transfers: {sorted(unmatched_transfer_codes)} | indices: {sorted(unmatched_index_codes)}")
+
+# 5. Year-by-year coverage & reconciliation audit
+audit = (
+    mg_annual.groupby("year", as_index=False)
+    .agg(
+        munis=("code_muni", "nunique"),
+        m_tr=("months_covered", "max"),
+        m_idx=("index_months_covered", "max"),
+        recip=("received_icms_e", "sum"),
+        uc_M=("conservation_units_brl", lambda s: round(s.sum() / 1e6, 2)),
+        san_M=("sanitation_brl", lambda s: round(s.sum() / 1e6, 2)),
+        ms_M=("mata_seca_brl", lambda s: round(s.sum() / 1e6, 2)),
+        tot_M=("total_icms_e_brl", lambda s: round(s.sum() / 1e6, 2)),
+        max_diff=("sum_abc_diff", lambda s: round(s.max(), 2)),
+    )
+)
+audit["yoy_pct"] = (audit["tot_M"].pct_change() * 100).round(1)
+print("\n=== YEAR-BY-YEAR AUDIT (MINAS GERAIS ICMS-E, 2002–2024) ===")
+print(audit.to_string(index=False))
+```
+
+---
+
+### Rio de Janeiro (RJ) — Brazilian VPN Required
+
+**Data Sources:**
+
+* **Fundação CEPERJ / SEAS / INEA — *Portal CEEP: ICMS Ecológico* (Composite IFCA Workbooks, AF 2011–2026):**
+  * **License:** No explicit Creative Commons/SPDX license badge is stated on the CEPERJ portal; published as public state environmental/fiscal data under Brazil's Access to Information Law (*Lei nº 12.527/2011*) and Rio de Janeiro State Law No. 5,100/2007 (note: Rio de Janeiro's central open-data portal `dadosabertos.rj.gov.br` uses CC BY 4.0 for hosted datasets).
+  * **APA Citation:** Fundação Centro Estadual de Estatísticas, Pesquisas e Formação de Servidores Públicos do Rio de Janeiro, Secretaria de Estado do Ambiente e Sustentabilidade, & Instituto Estadual do Ambiente. (2011–2026). *ICMS Ecológico: Índice Final de Conservação Ambiental (IFCA) e subíndices municipais, Anos Fiscais 2011–2026* [Data set]. Governo do Estado do Rio de Janeiro. https://www.rj.gov.br/ceperj/portal-ceep/icms-ecologico
+* **Instituto Brasileiro de Geografia e Estatística (IBGE) — Localidades API (UF 33):**
+  * **License:** Public Brazilian government open data under the Access to Information Law (*Lei nº 12.527/2011*) and National Open Data Policy (*Decreto nº 8.777/2016*); free public and academic reuse with attribution.
+  * **APA Citation:** Instituto Brasileiro de Geografia e Estatística. (n.d.). *API de Localidades: Municípios do Rio de Janeiro (UF 33)* [Data set]. https://servicodados.ibge.gov.br/api/v1/localidades/estados/33/municipios
+
+#### Download CEPERJ ICMS-E Workbooks (AF 2011–2026)
+
+**Overview:**
+
+1. Probe the CEPERJ hub URL to verify that the Brazilian VPN bypasses the portal's geo-block WAF.
+2. Breadth-first crawl the CEPERJ ICMS-E hub and subpages (`repasse-mensal`, `repasse-historico`, `anos-fiscais-anteriores`, and individual fiscal-year pages) to collect all `.xlsx`, `.xls`, `.csv`, and `.zip` links.
+3. Download each valid file to `data/raw/rj_icms_e/ceperj/` (verifying magic bytes and skipping cached files) and report detected year coverage.
+
+```{python}
+#| label: rj-download
+
+import re
+import time
+from pathlib import Path
+from urllib.parse import unquote, urljoin, urlparse
+
+import requests
+from bs4 import BeautifulSoup
+
+# Configuration
+HUB_URL = "https://www.rj.gov.br/ceperj/portal-ceep/icms-ecologico"
+SEED_SUBPAGES = [
+    HUB_URL,
+    f"{HUB_URL}/repasse-mensal",
+    f"{HUB_URL}/repasse-historico",
+    f"{HUB_URL}/anos-fiscais-anteriores",
+]
+RAW_DIR = Path("data/raw/rj_icms_e/ceperj")
+RAW_DIR.mkdir(parents=True, exist_ok=True)
+FORCE_DOWNLOAD = False
+
+session = requests.Session()
+session.headers.update({
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
+})
+
+
+def is_blocked(text: str) -> bool:
+    """Detect Rio de Janeiro state WAF geo-block pages."""
+    return ("20000018" in text) or ("Web Page Blocked" in text) or ("Acesso negado" in text)
+
+
+def sniff_magic(data: bytes) -> str:
+    """Identify binary file type from leading bytes."""
+    head = data[:32]
+    if head.startswith(b"PK\x03\x04"):
+        return "xlsx/zip"
+    if head.startswith(b"\xd0\xcf\x11\xe0"):
+        return "xls"
+    if head.startswith(b"%PDF"):
+        return "pdf"
+    if head.lstrip().lower().startswith((b"<!doc", b"<html", b"<script")):
+        return "html_error"
+    return "text/csv"
+
+
+# 1. Verify VPN bypasses geo-block
+probe = session.get(HUB_URL, timeout=30)
+if not probe.ok or is_blocked(probe.text):
+    raise RuntimeError(
+        f"CEPERJ blocked (HTTP {probe.status_code}). Confirm VPN is routed through Brazil."
+    )
+print(f"VPN OK — CEPERJ hub accessible ({len(probe.content):,} bytes).")
+
+# 2. Crawl hub and ICMS-E subpages to discover all spreadsheet/archive links
+to_visit = list(SEED_SUBPAGES)
+visited: set[str] = set()
+file_links: dict[str, tuple[str, str]] = {}
+
+while to_visit:
+    page_url = to_visit.pop(0)
+    if page_url in visited:
+        continue
+    visited.add(page_url)
+    try:
+        r = session.get(page_url, timeout=30)
+        if not r.ok or is_blocked(r.text):
+            print(f"  Skipping {page_url} (HTTP {r.status_code})")
+            continue
+    except Exception as e:
+        print(f"  Error fetching {page_url}: {e}")
+        continue
+
+    soup = BeautifulSoup(r.text, "html.parser")
+    for a in soup.find_all("a", href=True):
+        href = urljoin(page_url, a["href"].strip()).split("#")[0]
+        text = " ".join(a.get_text(" ", strip=True).split())
+        low = href.lower()
+
+        if re.search(r"\.(xlsx?|csv|zip)(\?|$)", low):
+            file_links.setdefault(href, (page_url, text))
+        elif (
+            "rj.gov.br/ceperj" in low
+            and any(k in low for k in ("icms-ecologico", "ano-fiscal", "repasse"))
+            and not re.search(r"\.(pdf|jpg|jpeg|png|svg|css|js)(\?|$)", low)
+            and href not in visited
+            and len(visited) + len(to_visit) < 40
+        ):
+            to_visit.append(href)
+    time.sleep(0.3)
+
+print(f"\nCrawled {len(visited)} CEPERJ pages; found {len(file_links)} downloadable files.")
+
+# 3. Download all discovered files and check year coverage
+downloaded: list[Path] = []
+for i, (url, _) in enumerate(sorted(file_links.items()), 1):
+    raw_name = Path(unquote(urlparse(url).path)).name or f"ceperj_{i}.bin"
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name)
+    dest = RAW_DIR / safe_name
+
+    if dest.exists() and not FORCE_DOWNLOAD:
+        kind = sniff_magic(dest.read_bytes())
+        print(f"  [cached]     {safe_name:55s} | {dest.stat().st_size/1024:7.1f} KB | {kind}")
+        if kind != "html_error":
+            downloaded.append(dest)
+        continue
+
+    try:
+        dl = session.get(url, timeout=60)
+        kind = sniff_magic(dl.content)
+        if dl.ok and kind != "html_error":
+            dest.write_bytes(dl.content)
+            downloaded.append(dest)
+            print(f"  [downloaded] {safe_name:55s} | {len(dl.content)/1024:7.1f} KB | {kind}")
+        else:
+            print(f"  [FAILED]     {safe_name:55s} | HTTP {dl.status_code} | {kind}")
+    except Exception as e:
+        print(f"  [ERROR]      {safe_name:55s} | {e}")
+    time.sleep(0.2)
+
+years_found = sorted({
+    int(y) for p in downloaded for y in re.findall(r"(?<!\d)(20[0-2]\d)(?!\d)", p.name)
+})
+if years_found:
+    missing = sorted(set(range(min(years_found), max(years_found) + 1)) - set(years_found))
+    print(f"\nDetected years: {min(years_found)}–{max(years_found)} | Missing: {missing or 'None'}")
+```
+
+#### Clean Rio de Janeiro ICMS-E Indices (AF 2011–2026)
+
+**Overview:**
+
+1. Fetch and cache the official 92 IBGE Rio de Janeiro municipalities (UF = 33).
+2. Select the single authoritative composite IFCA workbook for each fiscal year (AF 2011–2026), prioritizing republished/rectified final `.xlsx` versions when multiple files exist.
+3. Locate the final summary sheet in each workbook, map multi-row Portuguese headers to standardized English sub-indices (`irap_all_uc`, `irapm_muni_uc`, `irma_watersheds`, `irte_sewage`, `irdr_solid_waste`, `irrv_dump_remediation`, `iqsmma_governance`, `ifca`), and match all municipalities to `code_muni`.
+4. Pad to a balanced 92-municipality x 16-fiscal-year panel, export to `data/clean/rj_icms_e_indices_2011_2026.csv`, and print a year-by-year sum audit.
+
+```{python}
+#| label: rj-clean
+
+import numbers
+import re
+import unicodedata
+from pathlib import Path
+
+import pandas as pd
+import requests
+
+# Configuration
+RAW_DIR = Path("data/raw/rj_icms_e")
+CEPERJ_DIR = RAW_DIR / "ceperj"
+CLEAN_DIR = Path("data/clean")
+CLEAN_DIR.mkdir(parents=True, exist_ok=True)
+
+TARGET_YEARS = list(range(2011, 2027))  # Fiscal Years (AF) 2011–2026
+
+# Historical CEPERJ spelling variants -> IBGE ASCII names
+RJ_ALIASES = {
+    "PARATI": "PARATY",
+    "TRAJANO DE MORAIS": "TRAJANO DE MORAES",
+    "VARRE SAI": "VARRE-SAI",
+    "ARMACAO DE BUZIOS": "ARMACAO DOS BUZIOS",
+    "CAMPOS DE GOYTACAZES": "CAMPOS DOS GOYTACAZES",
+    "SAO JOSE DO VALE RIO PRETO": "SAO JOSE DO VALE DO RIO PRETO",
+}
+
+
+def norm_text(s: str) -> str:
+    """Strip diacritics and normalize whitespace to uppercase ASCII."""
+    s = unicodedata.normalize("NFKD", str(s))
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    return " ".join(s.upper().split())
+
+
+def parse_num(val) -> float | None:
+    """Convert numeric cells or Brazilian percentage/decimal strings to float."""
+    if pd.isna(val):
+        return None
+    if isinstance(val, numbers.Real) and not isinstance(val, bool):
+        return float(val)
+    s = str(val).strip()
+    if not s or s in {"-", "—", "N/A", "NA"}:
+        return None
+    s = s.replace("%", "").replace(" ", "")
+    if "," in s and "." in s:
+        s = s.replace(".", "").replace(",", ".")
+    elif "," in s:
+        s = s.replace(",", ".")
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+# 1. Fetch & cache official 92 IBGE Rio de Janeiro municipalities (UF = 33)
+def get_ibge_rj_municipalities() -> pd.DataFrame:
+    cache_path = RAW_DIR / "ibge_rj_municipalities.csv"
+    if cache_path.exists():
+        return pd.read_csv(cache_path, dtype={"code_muni": str})
+    url = "https://servicodados.ibge.gov.br/api/v1/localidades/estados/33/municipios"
+    r = requests.get(url, timeout=30)
+    r.raise_for_status()
+    rows = [
+        {"code_muni": str(m["id"]), "municipality_ibge": m["nome"], "muni_norm": norm_text(m["nome"])}
+        for m in r.json()
+    ]
+    df = pd.DataFrame(rows).sort_values("code_muni").reset_index(drop=True)
+    assert len(df) == 92, f"Expected 92 RJ municipalities, got {len(df)}"
+    df.to_csv(cache_path, index=False)
+    return df
+
+
+ibge_rj = get_ibge_rj_municipalities()
+ibge_name_to_code = ibge_rj.set_index("muni_norm")["code_muni"].to_dict()
+
+
+def match_rj_code(name: str) -> str | None:
+    """Resolve raw CEPERJ municipality name to 7-digit IBGE code."""
+    n = norm_text(name)
+    return ibge_name_to_code.get(RJ_ALIASES.get(n, n))
+
+
+# 2. Select best composite IFCA workbook per fiscal year (AF 2011–2026)
+def find_ifca_workbooks() -> dict[int, Path]:
+    files = sorted(p for p in CEPERJ_DIR.iterdir() if p.suffix.lower() in {".xlsx", ".xls"})
+    candidates: dict[int, list[Path]] = {}
+    for p in files:
+        n = p.name.lower()
+        if "repasse" in n:
+            continue
+        m = re.search(r"af[-_]?(\d{4})", n)
+        if not m:
+            continue
+        af = int(m.group(1))
+        if af not in TARGET_YEARS:
+            continue
+
+        is_sub_only = any(
+            k in n for k in (
+                "-uc-", "_uc", "bd-uc", "unidadesdeconservacao", "unidades-de-conservacao",
+                "-ete-", "bd-ete", "estac", "mananciais", "residuos", "vazadouro",
+                "-rsu-", "-smma-", "bd-rsu",
+            )
+        )
+        is_ifca = (
+            ("ifca" in n)
+            or ("indice-final" in n)
+            or (re.match(r"^icms-ecol-af\d{4}", n) is not None)
+        )
+        if is_ifca and not is_sub_only:
+            candidates.setdefault(af, []).append(p)
+
+    selected = {}
+    for af, grp in sorted(candidates.items()):
+        # Prefer republication/rectification -> final -> .xlsx
+        grp_sorted = sorted(
+            grp,
+            key=lambda p: (
+                "republica" in p.name.lower() or "retifica" in p.name.lower(),
+                "final" in p.name.lower(),
+                p.suffix.lower() == ".xlsx",
+                p.name,
+            ),
+        )
+        selected[af] = grp_sorted[-1]
+    return selected
+
+
+# 3. Classify multi-row IFCA headers and parse each workbook
+def classify_ifca_col(header_text: str) -> str | None:
+    """Map CEPERJ Portuguese acronym/header text to standardized English column names."""
+    h = norm_text(header_text)
+    if not h or h == "NAN":
+        return None
+    if re.search(r"\bIFCA\b", h) or "INDICE FINAL" in h or "INDICADOR FINAL" in h:
+        return "ifca"
+    if re.search(r"\bIRAPM\b", h):
+        return "irapm_muni_uc"
+    if re.search(r"\bIRAP\b", h):
+        return "irap_all_uc"
+    if re.search(r"\bIAPM\b", h):
+        return "iapm_raw"
+    if re.search(r"\bIAP\b", h):
+        return "iap_raw"
+    if re.search(r"\bIRMA\b", h) or "MANANCIA" in h:
+        return "irma_watersheds"
+    if re.search(r"\bIRTE\b", h) or "ESGOTO" in h:
+        return "irte_sewage"
+    if re.search(r"\bIRDL\b", h) or re.search(r"\bIRDR\b", h) or "DESTINACAO" in h or "RESIDUO" in h:
+        return "irdr_solid_waste"
+    if re.search(r"\bIRRV\b", h) or "VAZADOURO" in h or "REMEDIACAO" in h:
+        return "irrv_dump_remediation"
+    if "IQSMMA" in h:
+        return "iqsmma_governance"
+    if "HABILITAD" in h or re.search(r"\bSMMA\b", h):
+        return "smma_eligible"
+    return None
+
+
+def parse_ifca_workbook(af: int, path: Path) -> tuple[pd.DataFrame, list[str]]:
+    with pd.ExcelFile(path) as xl:
+        target_sheet = None
+        for s in xl.sheet_names:
+            sn = norm_text(s)
+            if ("FINAL" in sn and ("CONSERVA" in sn or "INDICE" in sn or "INDICADOR" in sn)) or "IFCA" in sn:
+                target_sheet = s
+        if target_sheet is None:
+            target_sheet = xl.sheet_names[-1]
+        df = pd.read_excel(xl, sheet_name=target_sheet, header=None)
+
+    muni_row, muni_col = None, None
+    for r in range(min(20, len(df))):
+        for c in range(min(5, df.shape[1])):
+            val = df.iloc[r, c]
+            if pd.notna(val) and norm_text(val) in {"MUNICIPIO", "MUNICIPIOS"}:
+                muni_row, muni_col = r, c
+                break
+        if muni_row is not None:
+            break
+    if muni_row is None:
+        raise ValueError(f"Could not find MUNICIPIO header in {path.name} [{target_sheet}]")
+
+    # Combine 3 header rows to capture stacked multi-row CEPERJ labels
+    col_map: dict[int, str] = {}
+    for c in range(muni_col + 1, df.shape[1]):
+        parts = [
+            str(df.iloc[rr, c]).strip()
+            for rr in (muni_row - 1, muni_row, muni_row + 1)
+            if 0 <= rr < len(df) and pd.notna(df.iloc[rr, c])
+        ]
+        std_col = classify_ifca_col(" ".join(parts))
+        if std_col and std_col not in col_map.values():
+            col_map[c] = std_col
+
+    records, unmatched = [], []
+    for r in range(muni_row + 1, len(df)):
+        raw_muni = df.iloc[r, muni_col]
+        if pd.isna(raw_muni):
+            continue
+        m_str = str(raw_muni).strip()
+        m_norm = norm_text(m_str)
+        if not m_norm or m_norm.startswith(("TOTAL", "ESTADO", "FONTE", "OBS", "NOTA", "MUNICIPIO")):
+            continue
+
+        code = match_rj_code(m_str)
+        if code is None:
+            if any(parse_num(df.iloc[r, c]) is not None for c in col_map):
+                unmatched.append(m_str)
+            continue
+
+        rec = {"fiscal_year": af, "code_muni": code, "source_file": path.name, "source_sheet": target_sheet}
+        for c, std_col in col_map.items():
+            val = df.iloc[r, c]
+            if std_col == "smma_eligible":
+                vn = norm_text(val) if pd.notna(val) else ""
+                rec[std_col] = 1 if vn in {"SIM", "OK", "1", "1.0"} else (0 if vn in {"NAO", "0", "0.0"} else None)
+            else:
+                rec[std_col] = parse_num(val)
+        records.append(rec)
+
+    return pd.DataFrame(records), unmatched
+
+
+# 4. Run parser across AF 2011–2026, pad to balanced grid, and export
+ifca_files = find_ifca_workbooks()
+print(f"Matched composite IFCA workbooks for {len(ifca_files)}/{len(TARGET_YEARS)} years.")
+for af, p in sorted(ifca_files.items()):
+    print(f"  AF {af}: {p.name}")
+
+frames = []
+all_unmatched: dict[int, list[str]] = {}
+for af, p in sorted(ifca_files.items()):
+    try:
+        df_af, unm = parse_ifca_workbook(af, p)
+        frames.append(df_af)
+        if unm:
+            all_unmatched[af] = unm
+    except Exception as e:
+        print(f"  ERROR parsing AF {af} ({p.name}): {e}")
+
+raw_panel = pd.concat(frames, ignore_index=True)
+
+grid = pd.MultiIndex.from_product(
+    [TARGET_YEARS, ibge_rj["code_muni"].tolist()], names=["fiscal_year", "code_muni"]
+).to_frame(index=False)
+
+rj_panel = (
+    grid
+    .merge(ibge_rj[["code_muni", "municipality_ibge"]], on="code_muni", how="left")
+    .merge(raw_panel, on=["fiscal_year", "code_muni"], how="left")
+)
+
+out_path = CLEAN_DIR / "rj_icms_e_indices_2011_2026.csv"
+rj_panel.to_csv(out_path, index=False)
+print(f"\nSaved: {out_path} | shape={rj_panel.shape}")
+print(f"Unmatched names: {all_unmatched or 'None'}")
+
+# 5. Year-by-year coverage & sum audit
+audit_cols = [
+    c for c in (
+        "irap_all_uc", "irapm_muni_uc", "irma_watersheds", "irte_sewage",
+        "irdr_solid_waste", "irrv_dump_remediation", "iqsmma_governance", "ifca",
+    )
+    if c in rj_panel.columns
+]
+audit = (
+    rj_panel.groupby("fiscal_year", as_index=False)
+    .agg(
+        munis_matched=("source_file", lambda s: s.notna().sum()),
+        **{f"{c}_sum": (c, lambda s: round(s.sum(), 3) if s.notna().any() else None) for c in audit_cols},
+    )
+)
+print("\n=== YEAR-BY-YEAR AUDIT (RIO DE JANEIRO ICMS-E INDICES, AF 2011–2026) ===")
+print(audit.to_string(index=False))
+```
+
+---
+
+### Rio Grande do Sul (RS)
+
+**Data Sources:**
+
+* **Secretaria da Fazenda do Estado do Rio Grande do Sul (SEFAZ-RS / Receita Estadual) — *ICMS Ecológico* & *IPM 2003–2027* Workbooks:**
+  * **License:** No explicit Creative Commons/SPDX license badge is stated on the portal; published as public state fiscal transparency data under Brazil's Access to Information Law (*Lei nº 12.527/2011*) and Rio Grande do Sul State Open Data Policy (*Decreto Estadual nº 55.647/2020*), permitting free public and academic reuse with attribution.
+  * **APA Citation:** Secretaria da Fazenda do Estado do Rio Grande do Sul. (2011–2026). *ICMS Ecológico e Índice de Participação dos Municípios (IPM): Séries históricas definitivas e repasses anuais* [Data set]. Receita Estadual do Rio Grande do Sul. https://atendimento.receita.rs.gov.br/outros-arquivos-icms-ecologico-apresentacoes-etc
+* **Instituto Brasileiro de Geografia e Estatística (IBGE) — Localidades API (UF 43):**
+  * **License:** Public Brazilian government open data under the Access to Information Law (*Lei nº 12.527/2011*) and National Open Data Policy (*Decreto nº 8.777/2016*); free public and academic reuse with attribution.
+  * **APA Citation:** Instituto Brasileiro de Geografia e Estatística. (n.d.). *API de Localidades: Municípios do Rio Grande do Sul (UF 43)* [Data set]. https://servicodados.ibge.gov.br/api/v1/localidades/estados/43/municipios
+
+#### Download SEFAZ-RS ICMS-E & IPM Workbooks
+
+**Overview:**
+
+1. Scrape the SEFAZ-RS ICMS-E downloads page to locate the *ICMS Ecológico* and *IPM 2003–2027* workbook links.
+2. Download both files to `data/raw/rs_icms_e/` (verifying magic bytes and skipping cached files unless `FORCE_DOWNLOAD = True`), unpacking any `.zip` container automatically.
+
+```{python}
+#| label: rs-download
+
+import re
+import zipfile
+from pathlib import Path
+from urllib.parse import unquote, urljoin, urlparse
+
+import requests
+from bs4 import BeautifulSoup
+
+# Configuration
+PAGE_URL = "https://atendimento.receita.rs.gov.br/outros-arquivos-icms-ecologico-apresentacoes-etc"
+RAW_DIR = Path("data/raw/rs_icms_e")
+RAW_DIR.mkdir(parents=True, exist_ok=True)
+FORCE_DOWNLOAD = False
+
+session = requests.Session()
+session.headers.update({
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
+})
+
+
+def sniff_ext(data: bytes, fallback: str = ".bin") -> str:
+    """Distinguish .xlsx, .zip, .xls, .pdf, and HTML error pages via magic bytes."""
+    head = data[:16]
+    if head.startswith(b"PK\x03\x04"):
+        return ".xlsx" if (b"xl/" in data[:4096] or b"[Content_Types].xml" in data[:4096]) else ".zip"
+    if head.startswith(b"\xd0\xcf\x11\xe0"):
+        return ".xls"
+    if head.startswith(b"%PDF"):
+        return ".pdf"
+    if head.lstrip().lower().startswith((b"<!doc", b"<html")):
+        return ".html_error"
+    return fallback
+
+
+# 1. Fetch page and isolate the two target workbooks (ICMS Ecológico + IPM 2003–2027)
+resp = session.get(PAGE_URL, timeout=30)
+resp.raise_for_status()
+soup = BeautifulSoup(resp.text, "html.parser")
+
+targets = []
+seen = set()
+for a in soup.find_all("a", href=True):
+    txt = " ".join(a.get_text(" ", strip=True).split())
+    href = urljoin(PAGE_URL, a["href"].strip())
+    if not txt or href in seen:
+        continue
+    low = txt.lower()
+    if ("icms ecológico" in low or "icms ecologico" in low) or ("ipm" in low and "2003" in low):
+        seen.add(href)
+        targets.append((txt, href))
+
+print(f"Downloading {len(targets)} target SEFAZ-RS file(s)...")
+
+# 2. Download files and unpack any .zip archives
+for txt, url in targets:
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", txt)[:70].strip("_")
+    cached = [p for p in RAW_DIR.glob(f"{slug}.*") if p.suffix != ".html_error"]
+
+    if cached and not FORCE_DOWNLOAD:
+        dest = cached[0]
+        print(f"  [cached]     {dest.name} ({dest.stat().st_size / 1e6:.2f} MB)")
+    else:
+        dl = session.get(url, timeout=120)
+        dl.raise_for_status()
+        fallback = Path(unquote(urlparse(url).path)).suffix.lower() or ".bin"
+        ext = sniff_ext(dl.content, fallback)
+        dest = RAW_DIR / f"{slug}{ext}"
+        dest.write_bytes(dl.content)
+        print(f"  [downloaded] {dest.name} ({len(dl.content) / 1e6:.2f} MB | {ext})")
+
+    if dest.suffix.lower() == ".zip":
+        unzip_dir = RAW_DIR / dest.stem
+        unzip_dir.mkdir(exist_ok=True)
+        with zipfile.ZipFile(dest, "r") as zf:
+            zf.extractall(unzip_dir)
+        print(f"    Unpacked into {unzip_dir.name}/")
+```
+
+#### Clean Rio Grande do Sul ICMS-E Data (2011–2026)
+
+**Overview:**
+
+1. Fetch and cache the official 497 IBGE Rio Grande do Sul municipalities (UF = 43) and build a crosswalk from SEFAZ-RS internal municipal codes (`Cod_Mun`) to 7-digit IBGE `code_muni`.
+2. Extract municipal protected-area, reservoir, and indigenous-land areas plus IPM area indices from `IPM_*.xlsx` (`Definitivos` tab, 2011–2026).
+3. Parse wide multi-year tabs from `ICMS_Ecol*.xlsx` for annual BRL transfers (`REPASSES ANUAIS ICMS`, 2014–2026), IPM sub-indices (`IPM`), and monthly coverage counts (`REPASSES MENSAIS ICMS `).
+4. Merge all components onto a balanced 497-municipality x 16-year grid, verify that `APA + Reservoirs + Indigenous` reconciles with the reported ICMS-E increment, save to `data/clean/rs_icms_e_annual_2011_2026.csv`, and print a coverage audit.
+
+```{python}
+#| label: rs-clean
+
+import re
+import unicodedata
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import requests
+
+# Configuration
+RAW_DIR = Path("data/raw/rs_icms_e")
+CLEAN_DIR = Path("data/clean")
+CLEAN_DIR.mkdir(parents=True, exist_ok=True)
+
+icms_path = sorted(RAW_DIR.glob("ICMS_Ecol*.xlsx"))[0]
+ipm_path = sorted(RAW_DIR.glob("IPM_*.xlsx"))[0]
+TARGET_YEARS = list(range(2011, 2027))  # 2011–2026 (excludes provisional 2027)
+
+# SEFAZ-RS spelling variants -> IBGE ASCII names
+RS_ALIASES = {
+    "BARAO DO COTEGIPE": "BARAO DE COTEGIPE",
+    "CHIAPETA": "CHIAPETTA",
+    "SANT ANA DO LIVRAMENTO": "SANT'ANA DO LIVRAMENTO",
+    "SANTANA DO LIVRAMENTO": "SANT'ANA DO LIVRAMENTO",
+    "VESPASSIANO CORREA": "VESPASIANO CORREA",
+}
+
+
+def norm_text(s: str) -> str:
+    """Strip diacritics and punctuation; normalize whitespace to uppercase ASCII."""
+    s = unicodedata.normalize("NFKD", str(s))
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    s = s.upper().replace("-", " ")
+    s = re.sub(r"[^A-Z0-9' ]+", " ", s)
+    return " ".join(s.split())
+
+
+# 1. Fetch & cache official 497 IBGE Rio Grande do Sul municipalities (UF = 43)
+def get_ibge_rs_municipalities() -> pd.DataFrame:
+    cache_path = RAW_DIR / "ibge_rs_municipalities.csv"
+    if cache_path.exists():
+        return pd.read_csv(cache_path, dtype={"code_muni": str})
+    url = "https://servicodados.ibge.gov.br/api/v1/localidades/estados/43/municipios"
+    r = requests.get(url, timeout=30)
+    r.raise_for_status()
+    rows = [
+        {"code_muni": str(m["id"]), "municipality_ibge": m["nome"], "muni_key": norm_text(m["nome"])}
+        for m in r.json()
+    ]
+    df = pd.DataFrame(rows).sort_values("code_muni").reset_index(drop=True)
+    assert len(df) == 497, f"Expected 497 RS municipalities, got {len(df)}"
+    df.to_csv(cache_path, index=False)
+    return df
+
+
+ibge_rs = get_ibge_rs_municipalities()
+ibge_name_to_code = ibge_rs.set_index("muni_key")["code_muni"].to_dict()
+
+
+def match_rs_code(name: str) -> str | None:
+    """Map SEFAZ-RS municipality name to 7-digit IBGE code."""
+    k = norm_text(name)
+    return ibge_name_to_code.get(RS_ALIASES.get(k, k))
+
+
+# 2. Load IPM Definitivos (2011–2026) and build Cod_Mun -> IBGE crosswalk
+ipm_def = pd.read_excel(ipm_path, sheet_name="Definitivos")
+ipm_def = ipm_def[ipm_def["Ano_IPM"].isin(TARGET_YEARS)].copy()
+ipm_def["Cod_Mun"] = pd.to_numeric(ipm_def["Cod_Mun"], errors="coerce").astype("Int64")
+
+cod_names = ipm_def.sort_values("Ano_IPM").groupby("Cod_Mun", as_index=False)["Município"].last()
+cod_names["code_muni"] = cod_names["Município"].map(match_rs_code)
+unmatched_cods = cod_names[cod_names["code_muni"].isna()]
+if not unmatched_cods.empty:
+    print("WARNING — Unmatched SEFAZ-RS Cod_Mun:\n", unmatched_cods.to_string(index=False))
+
+cod_to_ibge = cod_names.dropna(subset=["code_muni"]).set_index("Cod_Mun")["code_muni"].to_dict()
+print(f"Crosswalk matched {len(cod_to_ibge)}/497 SEFAZ-RS codes to IBGE.")
+
+ipm_def["code_muni"] = ipm_def["Cod_Mun"].map(cod_to_ibge)
+for c in ("Area_Total", "Area_APAs", "Area_Barragens", "Area_Indigenas", "Area_Calculada", "Ind_Area", "Ind_Retorno"):
+    ipm_def[c] = pd.to_numeric(ipm_def[c], errors="coerce")
+
+# In 2019–2021, non-recipient municipalities appear as NaN rather than 0
+for c in ("Area_APAs", "Area_Barragens", "Area_Indigenas"):
+    ipm_def[c] = ipm_def[c].fillna(0.0)
+
+ipm_clean = (
+    ipm_def.dropna(subset=["code_muni"])
+    .rename(columns={
+        "Ano_IPM": "year",
+        "Area_Total": "area_total_km2",
+        "Area_APAs": "area_apa_km2",
+        "Area_Barragens": "area_reservoirs_km2",
+        "Area_Indigenas": "area_indigenous_km2",
+        "Area_Calculada": "area_calculated_km2",
+        "Ind_Area": "ind_area_ipm",
+        "Ind_Retorno": "ind_retorno_ipm",
+    })[[
+        "year", "code_muni", "area_total_km2", "area_apa_km2",
+        "area_reservoirs_km2", "area_indigenous_km2", "area_calculated_km2",
+        "ind_area_ipm", "ind_retorno_ipm",
+    ]]
+    .drop_duplicates(subset=["year", "code_muni"], keep="last")
+)
+
+
+# 3. Parse wide multi-year sheets ('REPASSES ANUAIS ICMS' and 'IPM')
+def parse_wide_sefaz_sheet(sheet_name: str, sub_map: dict[str, str]) -> pd.DataFrame:
+    df = pd.read_excel(icms_path, sheet_name=sheet_name, header=None)
+    yr_row = df.iloc[0].ffill()
+    sub_row = df.iloc[1]
+
+    year_cols: dict[int, dict[str, int]] = {}
+    for c in range(2, df.shape[1]):
+        yr_val, sub_val = yr_row.iloc[c], sub_row.iloc[c]
+        if pd.isna(yr_val) or pd.isna(sub_val):
+            continue
+        m = re.search(r"(20\d{2})", str(yr_val))
+        if not m or int(m.group(1)) not in TARGET_YEARS:
+            continue
+        sub_norm = norm_text(sub_val)
+        if sub_norm in sub_map:
+            year_cols.setdefault(int(m.group(1)), {})[sub_map[sub_norm]] = c
+
+    data = df.iloc[2:].copy()
+    data["Cod_Mun"] = pd.to_numeric(data.iloc[:, 0], errors="coerce").astype("Int64")
+    data = data.dropna(subset=["Cod_Mun"])
+    data["code_muni"] = data["Cod_Mun"].map(cod_to_ibge)
+    data = data.dropna(subset=["code_muni"])
+
+    frames = []
+    for yr, cmap in sorted(year_cols.items()):
+        part = pd.DataFrame({"year": yr, "code_muni": data["code_muni"].values})
+        for std_name, col_idx in cmap.items():
+            part[std_name] = pd.to_numeric(data.iloc[:, col_idx].values, errors="coerce")
+        frames.append(part)
+    return pd.concat(frames, ignore_index=True)
+
+
+transfers_ann = parse_wide_sefaz_sheet(
+    "REPASSES ANUAIS ICMS",
+    {
+        "AREA TOTAL": "area_base_brl",
+        "APAS": "apa_brl",
+        "BARRAGENS": "reservoirs_brl",
+        "INDIGENAS": "indigenous_brl",
+        "I AREA": "i_area_brl",
+        "ICMS ECOLOGICO ACRESCIMO": "icms_e_increment_brl",
+        "ICMS TOTAL": "icms_total_brl",
+    },
+)
+ipm_sub = parse_wide_sefaz_sheet(
+    "IPM",
+    {
+        "AREA TOTAL": "area_base_ipm",
+        "APAS": "apa_ipm",
+        "BARRAGENS": "reservoirs_ipm",
+        "INDIGENAS": "indigenous_ipm",
+    },
+)
+
+# Note: SEFAZ-RS sheet name intentionally contains a trailing space
+monthly_hdr = pd.read_excel(icms_path, sheet_name="REPASSES MENSAIS ICMS ", header=None, nrows=1)
+months_by_year: dict[int, set[int]] = {}
+for val in monthly_hdr.iloc[0, 2:].dropna():
+    dt = pd.to_datetime(val, errors="coerce")
+    if pd.notna(dt):
+        months_by_year.setdefault(int(dt.year), set()).add(int(dt.month))
+months_df = pd.DataFrame([
+    {"year": yr, "months_covered": len(ms)} for yr, ms in sorted(months_by_year.items())
+])
+
+# 4. Merge onto balanced 2011–2026 x 497 municipality grid and export
+grid = pd.MultiIndex.from_product(
+    [TARGET_YEARS, ibge_rs["code_muni"].tolist()], names=["year", "code_muni"]
+).to_frame(index=False)
+
+rs_panel = (
+    grid
+    .merge(ibge_rs[["code_muni", "municipality_ibge"]], on="code_muni", how="left")
+    .merge(months_df, on="year", how="left")
+    .merge(ipm_clean, on=["year", "code_muni"], how="left")
+    .merge(ipm_sub, on=["year", "code_muni"], how="left")
+    .merge(transfers_ann, on=["year", "code_muni"], how="left")
+)
+
+rs_panel["months_covered"] = rs_panel["months_covered"].fillna(0).astype(int)
+rs_panel["received_icms_e"] = (rs_panel["icms_e_increment_brl"].fillna(0) > 0).astype(int)
+rs_panel["sum_diff"] = (
+    rs_panel["apa_brl"]
+    + rs_panel["reservoirs_brl"]
+    + rs_panel["indigenous_brl"]
+    - rs_panel["icms_e_increment_brl"]
+).abs()
+
+out_path = CLEAN_DIR / "rs_icms_e_annual_2011_2026.csv"
+rs_panel.drop(columns=["sum_diff"]).to_csv(out_path, index=False)
+print(f"\nSaved: {out_path} | shape={rs_panel.shape}")
+
+# 5. Year-by-year coverage & reconciliation audit
+audit = (
+    rs_panel.groupby("year", as_index=False)
+    .agg(
+        munis=("code_muni", "nunique"),
+        m_tr=("months_covered", "max"),
+        apa_pos=("area_apa_km2", lambda s: (s > 0).sum()),
+        recip=("received_icms_e", "sum"),
+        apa_M=("apa_brl", lambda s: round(s.sum() / 1e6, 2) if s.notna().any() else np.nan),
+        bar_M=("reservoirs_brl", lambda s: round(s.sum() / 1e6, 2) if s.notna().any() else np.nan),
+        ind_M=("indigenous_brl", lambda s: round(s.sum() / 1e6, 2) if s.notna().any() else np.nan),
+        tot_M=("icms_e_increment_brl", lambda s: round(s.sum() / 1e6, 2) if s.notna().any() else np.nan),
+        max_diff=("sum_diff", lambda s: round(s.max(), 2) if s.notna().any() else np.nan),
+    )
+)
+audit["yoy_pct"] = (audit["tot_M"].pct_change() * 100).round(1)
+print("\n=== YEAR-BY-YEAR AUDIT (RIO GRANDE DO SUL ICMS-E, 2011–2026) ===")
+print(audit.to_string(index=False))
+```
+
+---
+
+### Mato Grosso do Sul (MS)
+
+**Data Sources:**
+
+* **Instituto de Meio Ambiente de Mato Grosso do Sul (IMASUL) & Secretaria de Meio Ambiente, Desenvolvimento, Ciência, Tecnologia e Inovação (SEMADESC, formerly SEMAGRO) — Definitive ICMS-E Resolutions (2007–2025 for FY 2008–2026):**
+  * **License:** Official state resolutions published in the *Diário Oficial do Estado de Mato Grosso do Sul* (DOE-MS) are excluded from copyright protection under Article 8, IV of Brazil's Copyright Law (*Lei nº 9.610/1998*) and are public open data under the Access to Information Law (*Lei nº 12.527/2011*); no separate Creative Commons/SPDX badge is listed on the portals.
+  * **APA Citation:** Instituto de Meio Ambiente de Mato Grosso do Sul & Secretaria de Meio Ambiente, Desenvolvimento, Ciência, Tecnologia e Inovação. (2007–2025). *Resoluções dos Índices Definitivos do ICMS Ecológico de Mato Grosso do Sul (Anos Fiscais 2008–2026)* [Data set]. Governo do Estado de Mato Grosso do Sul. https://www.imasul.ms.gov.br/programas-e-projetos/icms-ecologico/
+* **Instituto Brasileiro de Geografia e Estatística (IBGE) — Localidades API (UF 50):**
+  * **License:** Public Brazilian government open data under the Access to Information Law (*Lei nº 12.527/2011*) and National Open Data Policy (*Decreto nº 8.777/2016*); free public and academic reuse with attribution.
+  * **APA Citation:** Instituto Brasileiro de Geografia e Estatística. (n.d.). *API de Localidades: Municípios de Mato Grosso do Sul (UF 50)* [Data set]. https://servicodados.ibge.gov.br/api/v1/localidades/estados/50/municipios
+
+#### Download IMASUL & SEMADESC Resolution PDFs (2007–2025)
+
+**Overview:**
+
+1. Scrape the IMASUL ICMS-E hub and SEMADESC 2025 announcement page for candidate index/resolution files while filtering out guides, forms, and presentations.
+2. Query the WordPress Media REST API (`/wp-json/wp/v2/media`) on both IMASUL and SEMADESC to recover historical uploaded DOE-MS resolution PDFs.
+3. Download all candidate files to `data/raw/ms_icms_e/` (verifying magic bytes and skipping cached files unless `FORCE_DOWNLOAD = True`) and print a year-coverage summary.
+
+```{python}
+#| label: ms-download
+
+import re
+import time
+from pathlib import Path
+from urllib.parse import unquote, urljoin, urlparse
+
+import requests
+import urllib3
+from bs4 import BeautifulSoup
+
+# MS state portals periodically serve incomplete intermediate SSL chains
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+# Configuration
+IMASUL_HUB = "https://www.imasul.ms.gov.br/programas-e-projetos/icms-ecologico/"
+SEMADESC_2025 = (
+    "https://www.semadesc.ms.gov.br/governo-divulga-indices-definitivos-da-"
+    "participacao-dos-municipios-na-distribuicao-do-icms-ecologico-para-2025/"
+)
+RAW_DIR = Path("data/raw/ms_icms_e")
+RAW_DIR.mkdir(parents=True, exist_ok=True)
+FORCE_DOWNLOAD = False
+
+
+def sniff_ext(data: bytes, fallback: str = ".bin") -> str:
+    """Detect actual file type from leading magic bytes."""
+    head = data[:16]
+    if head.startswith(b"PK\x03\x04"):
+        return ".xlsx" if (b"xl/" in data[:4096] or b"[Content_Types].xml" in data[:4096]) else ".zip"
+    if head.startswith(b"\xd0\xcf\x11\xe0"):
+        return ".xls"
+    if head.startswith(b"%PDF"):
+        return ".pdf"
+    if head.lstrip().lower().startswith((b"<!doc", b"<html")):
+        return ".html_error"
+    return fallback
+
+
+def is_index_or_transfer_file(name_or_url: str) -> bool:
+    """Keep ICMS-E index/resolution files while excluding guides, checklists, and forms."""
+    s = name_or_url.lower()
+    if not re.search(r"\.(xlsx?|csv|pdf|zip)(\?|$)", s):
+        return False
+    if any(
+        k in s for k in (
+            "guia", "checklist", "formulario", "formulário", "oficina",
+            "apresenta", "cartilha", "manual", "edital", "modelo", "termo",
+            "leite", "usinas", "mei", "confaz",
+        )
+    ):
+        return False
+    return any(
+        k in s for k in (
+            "indice", "índice", "icms", "repasse", "resolucao",
+            "resolução", "definitiv", "provisor", "tabela", "uc", "ecolog",
+        )
+    )
+
+
+session = requests.Session()
+session.trust_env = False
+session.headers.update({
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
+})
+
+discovered: dict[str, tuple[str, str]] = {}
+
+# 1. Scrape IMASUL hub and SEMADESC 2025 page
+for label, page_url in (("IMASUL_HUB", IMASUL_HUB), ("SEMADESC_2025", SEMADESC_2025)):
+    try:
+        r = session.get(page_url, timeout=30, verify=False)
+        if not r.ok:
+            continue
+        soup = BeautifulSoup(r.text, "html.parser")
+        body = soup.find("main") or soup.find("article") or soup
+        for a in body.find_all("a", href=True):
+            href = urljoin(page_url, a["href"].strip()).split("#")[0]
+            txt = " ".join(a.get_text(" ", strip=True).split())
+            if is_index_or_transfer_file(href) or is_index_or_transfer_file(f"{txt} {href}"):
+                discovered.setdefault(href, (label, txt or Path(unquote(urlparse(href).path)).name))
+    except Exception as e:
+        print(f"  {label} error: {e}")
+
+# 2. Query WordPress Media API on IMASUL & SEMADESC for historical resolution PDFs
+for site_name, base in (
+    ("IMASUL_WP", "https://www.imasul.ms.gov.br/wp-json/wp/v2/media"),
+    ("SEMADESC_WP", "https://www.semadesc.ms.gov.br/wp-json/wp/v2/media"),
+):
+    for q in ("icms", "indice"):
+        page = 1
+        while page <= 5:
+            try:
+                r = session.get(base, params={"search": q, "per_page": 50, "page": page}, timeout=30, verify=False)
+                if r.status_code == 400 or not r.ok:
+                    break
+                items = r.json()
+                if not items:
+                    break
+                for it in items:
+                    src_url = it.get("source_url", "")
+                    title = BeautifulSoup(
+                        it.get("title", {}).get("rendered", ""), "html.parser"
+                    ).get_text(" ", strip=True)
+                    if src_url and is_index_or_transfer_file(src_url):
+                        discovered.setdefault(src_url, (site_name, title))
+                if len(items) < 50:
+                    break
+                page += 1
+                time.sleep(0.2)
+            except Exception as e:
+                print(f"  {site_name} ({q!r} p.{page}) error: {e}")
+                break
+
+print(f"Discovered {len(discovered)} candidate MS resolution/index files.")
+
+# 3. Download all discovered files and summarize year coverage
+downloaded: list[Path] = []
+for url, (_, lbl) in sorted(discovered.items()):
+    raw_name = Path(unquote(urlparse(url).path)).name or lbl
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name)[:95].strip("_")
+    dest = RAW_DIR / safe_name
+
+    if dest.exists() and not FORCE_DOWNLOAD:
+        print(f"  [cached]     {dest.name} ({dest.stat().st_size / 1024:.1f} KB)")
+        downloaded.append(dest)
+        continue
+
+    try:
+        dl = session.get(url, timeout=60, verify=False)
+        dl.raise_for_status()
+        ext = sniff_ext(dl.content, dest.suffix.lower() or ".bin")
+        if ext == ".html_error":
+            print(f"  [SKIP HTML]  {safe_name}")
+            continue
+        if dest.suffix.lower() != ext:
+            dest = dest.with_suffix(ext)
+        dest.write_bytes(dl.content)
+        downloaded.append(dest)
+        print(f"  [downloaded] {dest.name} ({len(dl.content) / 1024:.1f} KB)")
+    except Exception as e:
+        print(f"  [ERROR]      {safe_name}: {e}")
+    time.sleep(0.15)
+
+years_found = sorted({
+    int(y) for p in downloaded for y in re.findall(r"(?<!\d)(20[0-2]\d)(?!\d)", p.name)
+})
+if years_found:
+    missing = sorted(set(range(min(years_found), max(years_found) + 1)) - set(years_found))
+    print(f"\nDetected years: {min(years_found)}–{max(years_found)} | Missing: {missing or 'None'}")
+```
+
+#### Clean Mato Grosso do Sul ICMS-E Indices (FY 2008–2026)
+
+**Overview:**
+
+1. Fetch and cache the official 79 IBGE Mato Grosso do Sul municipalities (UF = 50).
+2. Extract ordered text lines from each definitive DOE-MS resolution PDF (2007–2025, corresponding to Fiscal Years 2008–2026), applying a 2-column gutter split for pre-2019 gazette layouts.
+3. Parse `ANEXO I` (composite general index, `indice_geral`) and `ANEXO II` (Protected Areas + Indigenous Lands sub-index, `indice_uc_ti`, and its 70% contribution to the general index), mapping historical spelling variants to IBGE codes.
+4. Pad to a balanced 79-municipality x 19-fiscal-year panel (noting that FY 2008–2012 `ANEXO I` is pure UC/TI prior to the solid-waste component), export to `data/clean/ms_icms_e_indices_2008_2026.csv`, and print a reconciliation audit.
+
+```{python}
+#| label: ms-clean
+
+import re
+import unicodedata
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pdfplumber
+import requests
+
+# Configuration
+RAW_DIR = Path("data/raw/ms_icms_e")
+CLEAN_DIR = Path("data/clean")
+CLEAN_DIR.mkdir(parents=True, exist_ok=True)
+
+# Authoritative definitive resolution PDF per resolution year (applies to fiscal_year = res_year + 1)
+DEFINITIVE_PATTERNS = {
+    **{yr: f"Indices-Definitivos-{yr}.pdf" for yr in range(2007, 2014)},
+    2014: "Publica*Definitivo_2014.pdf",
+    2015: "Publica*Definitivo_2015.pdf",
+    2016: "Publica*Definitivo_2016.pdf",
+    2017: "Republica*Definitivo_2017.pdf",
+    2018: "ICMS-Ecologico*Definitivo_2018.pdf",
+    2019: "Publicacao-de-Indice-Definitivo_2019.pdf",
+    2020: "RESOLUCAO-SEMAGRO-MS-n.-725-DE-29-DE-DEZEMBRO-DE-2020*.pdf",
+    2021: "Reso.-Indice-Definitivo_ICMs-Ecologio_DO10716_23_12_2021.pdf",
+    2022: "RESOLUCAO_SEMAGRO_788_2022_INDICES_DEFINITIVOS.pdf",
+    2023: "Indices-Definitivos-2023-DOE-11.367_28_12_2023.pdf",
+    2024: "Resolucao-Semadesc-MS-n.-074-2024-Indices-DEFINITIVOS*.pdf",
+    2025: "Resolucao-Semadesc-MS-n.-132-2025-INDICES-DEFINITIVOS*.pdf",
+}
+
+# Historical DOE-MS spelling variants -> IBGE ASCII names
+MS_ALIASES = {
+    "AMAMBAY": "AMAMBAI",
+    "BATAGUACU": "BATAGUASSU",
+    "BATAIPORA": "BATAYPORA",
+    "NOVA ALVORADA": "NOVA ALVORADA DO SUL",
+    "RIO VERDE": "RIO VERDE DE MATO GROSSO",
+    "RIO VERDE DE MT": "RIO VERDE DE MATO GROSSO",
+    "SAO GABRIEL": "SAO GABRIEL DO OESTE",
+    "SAO GABRIEL D'OESTE": "SAO GABRIEL DO OESTE",
+}
+
+ANEXO_RE = re.compile(r"^\s*ANEXO\s+([IVX]+)\b", re.IGNORECASE)
+ROW_2NUM_RE = re.compile(r"^([A-Za-zÀ-ÿ'`.\-\s]+?)\s+(\d{1,3},\d{2,6})\s+(\d{1,3},\d{2,6})\s*$")
+ROW_1NUM_RE = re.compile(r"^([A-Za-zÀ-ÿ'`.\-\s]+?)\s+(\d{1,3},\d{2,6})\s*$")
+
+
+def strip_accents(s: str) -> str:
+    """Remove Unicode combining marks."""
+    return "".join(
+        ch for ch in unicodedata.normalize("NFKD", str(s)) if not unicodedata.combining(ch)
+    )
+
+
+def norm_muni(s: str) -> str:
+    """Normalize municipality name to uppercase ASCII."""
+    s = strip_accents(s).upper().replace("-", " ")
+    s = re.sub(r"[^A-Z0-9' ]+", " ", s)
+    return " ".join(s.split())
+
+
+def parse_br_num(s: str) -> float | None:
+    """Parse Brazilian decimal string ('12,3456') into float."""
+    s = str(s).strip().replace(" ", "")
+    if not s or s in {"-", "—"}:
+        return None
+    if "," in s and "." in s:
+        s = s.replace(".", "").replace(",", ".")
+    elif "," in s:
+        s = s.replace(",", ".")
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+# 1. Fetch & cache official 79 IBGE Mato Grosso do Sul municipalities (UF = 50)
+def get_ibge_ms_municipalities() -> pd.DataFrame:
+    cache_path = RAW_DIR / "ibge_ms_municipalities.csv"
+    if cache_path.exists():
+        return pd.read_csv(cache_path, dtype={"code_muni": str})
+    url = "https://servicodados.ibge.gov.br/api/v1/localidades/estados/50/municipios"
+    r = requests.get(url, timeout=30)
+    r.raise_for_status()
+    rows = [
+        {"code_muni": str(m["id"]), "municipality_ibge": m["nome"], "muni_key": norm_muni(m["nome"])}
+        for m in r.json()
+    ]
+    df = pd.DataFrame(rows).sort_values("code_muni").reset_index(drop=True)
+    assert len(df) == 79, f"Expected 79 MS municipalities, got {len(df)}"
+    df.to_csv(cache_path, index=False)
+    return df
+
+
+ibge_ms = get_ibge_ms_municipalities()
+ibge_name_to_code = ibge_ms.set_index("muni_key")["code_muni"].to_dict()
+
+
+def match_ms_code(raw_name: str) -> str | None:
+    """Map raw DOE-MS municipality name to 7-digit IBGE code."""
+    k = norm_muni(raw_name)
+    return ibge_name_to_code.get(MS_ALIASES.get(k, k))
+
+
+# 2. Layout-aware PDF text extractor (splits 2-column pre-2019 DOE-MS pages)
+def extract_ordered_lines(pdf_path: Path, res_year: int) -> list[str]:
+    lines: list[str] = []
+    with pdfplumber.open(pdf_path) as pdf:
+        for page in pdf.pages:
+            if res_year >= 2019:
+                lines.extend((page.extract_text() or "").splitlines())
+                continue
+
+            w, h = page.width, page.height
+            words = page.extract_words(keep_blank_chars=False)
+            body_words = [wd for wd in words if wd["top"] > 60]
+            mid = w / 2.0
+            crossing = sum(1 for wd in body_words if wd["x0"] < mid - 4 and wd["x1"] > mid + 4)
+
+            if len(body_words) > 25 and (crossing / len(body_words)) < 0.05:
+                left_txt = page.crop((0, 0, mid, h)).extract_text() or ""
+                right_txt = page.crop((mid, 0, w, h)).extract_text() or ""
+                # True 2-column DOE-MS page has numeric table rows in the left half and text in the right
+                left_has_nums = len(re.findall(r"\d+,\d{2,}", left_txt)) >= 2
+                right_has_words = len(re.findall(r"[A-Za-zÀ-ÿ]{4,}", right_txt)) >= 5
+                if left_has_nums and right_has_words:
+                    lines.extend(left_txt.splitlines())
+                    lines.extend(right_txt.splitlines())
+                    continue
+
+            lines.extend((page.extract_text() or "").splitlines())
+    return lines
+
+
+# 3. Parse ANEXO I (General) and ANEXO II (UC/TI) from ordered lines
+def parse_ms_resolution(res_year: int, pdf_path: Path) -> tuple[pd.DataFrame, list[str]]:
+    lines = extract_ordered_lines(pdf_path, res_year)
+    anexo = None
+    geral: dict[str, float] = {}
+    uc_ti: dict[str, tuple[float, float | None]] = {}
+    unmatched: list[str] = []
+
+    target_anexos = {"I", "II"} if res_year >= 2014 else {"I"}
+
+    for ln in lines:
+        s = ln.strip()
+        if not s:
+            continue
+        m_an = ANEXO_RE.match(s)
+        if m_an:
+            anexo = m_an.group(1).upper()
+            continue
+        if anexo not in target_anexos:
+            continue
+
+        m2 = ROW_2NUM_RE.match(s)
+        m1 = ROW_1NUM_RE.match(s) if not m2 else None
+        if not (m2 or m1):
+            continue
+
+        muni_raw = (m2.group(1) if m2 else m1.group(1)).strip()
+        m_norm = norm_muni(muni_raw)
+        if not m_norm or m_norm.startswith(("TOTAL", "MUNICIPIO", "INDICE", "ESTADO", "FONTE", "OBS", "PARTICIPACAO")):
+            continue
+
+        code = match_ms_code(muni_raw)
+        if code is None:
+            if 3 <= len(m_norm) <= 35:
+                unmatched.append(muni_raw)
+            continue
+
+        if anexo == "I":
+            val = parse_br_num(m2.group(2) if m2 else m1.group(2))
+            if val is not None and code not in geral:
+                geral[code] = val
+        elif anexo == "II":
+            v1 = parse_br_num(m2.group(2) if m2 else m1.group(2))
+            v2 = parse_br_num(m2.group(3)) if m2 else None
+            if v1 is not None and code not in uc_ti:
+                uc_ti[code] = (v1, v2)
+
+    recs = []
+    for code in sorted(set(geral) | set(uc_ti)):
+        u_val, u_contrib = uc_ti.get(code, (None, None))
+        recs.append({
+            "resolution_year": res_year,
+            "fiscal_year": res_year + 1,
+            "code_muni": code,
+            "indice_geral": geral.get(code),
+            "indice_uc_ti": u_val,
+            "uc_ti_contrib_geral": u_contrib,
+            "source_file": pdf_path.name,
+        })
+    return pd.DataFrame(recs), sorted(set(unmatched))
+
+
+# 4. Run parser across 2007–2025 (FY 2008–2026), pad to balanced grid, and export
+frames = []
+all_unmatched: dict[int, list[str]] = {}
+for res_yr, pat in sorted(DEFINITIVE_PATTERNS.items()):
+    hits = sorted(RAW_DIR.glob(pat))
+    if not hits:
+        print(f"  [MISSING] {res_yr}: {pat}")
+        continue
+    df_yr, unm = parse_ms_resolution(res_yr, hits[0])
+    frames.append(df_yr)
+    if unm:
+        all_unmatched[res_yr] = unm
+
+raw_panel = pd.concat(frames, ignore_index=True)
+
+fiscal_years = list(range(2008, 2027))
+grid = pd.MultiIndex.from_product(
+    [fiscal_years, ibge_ms["code_muni"].tolist()], names=["fiscal_year", "code_muni"]
+).to_frame(index=False)
+
+ms_panel = (
+    grid
+    .merge(ibge_ms[["code_muni", "municipality_ibge"]], on="code_muni", how="left")
+    .merge(raw_panel, on=["fiscal_year", "code_muni"], how="left")
+)
+
+ms_panel["indice_geral"] = ms_panel["indice_geral"].fillna(0.0)
+# FY 2008–2012 (pre-solid-waste): ANEXO I is pure UC/TI; FY 2015–2026: fill non-listed with 0.0
+ms_panel.loc[ms_panel["fiscal_year"] <= 2012, "indice_uc_ti"] = ms_panel.loc[
+    ms_panel["fiscal_year"] <= 2012, "indice_geral"
+]
+ms_panel.loc[ms_panel["fiscal_year"] >= 2015, "indice_uc_ti"] = ms_panel.loc[
+    ms_panel["fiscal_year"] >= 2015, "indice_uc_ti"
+].fillna(0.0)
+ms_panel["has_uc_ti"] = (ms_panel["indice_uc_ti"].fillna(0.0) > 0).astype(int)
+
+out_path = CLEAN_DIR / "ms_icms_e_indices_2008_2026.csv"
+ms_panel.to_csv(out_path, index=False)
+print(f"Saved: {out_path} | shape={ms_panel.shape}")
+print(f"Unmatched names: {all_unmatched or 'None'}")
+
+# 5. Year-by-year reconciliation audit
+audit = (
+    ms_panel.groupby("fiscal_year", as_index=False)
+    .agg(
+        munis=("code_muni", "nunique"),
+        geral_pos=("indice_geral", lambda s: (s > 0).sum()),
+        geral_sum=("indice_geral", lambda s: round(s.sum(), 3)),
+        uc_pos=("indice_uc_ti", lambda s: (s > 0).sum()),
+        uc_sum=("indice_uc_ti", lambda s: round(s.sum(), 3) if s.notna().any() else np.nan),
+        contrib_sum=("uc_ti_contrib_geral", lambda s: round(s.sum(), 3) if s.notna().any() else np.nan),
+    )
+)
+print("\n=== YEAR-BY-YEAR AUDIT (MATO GROSSO DO SUL ICMS-E, FY 2008–2026) ===")
+print(audit.to_string(index=False))
+```
+

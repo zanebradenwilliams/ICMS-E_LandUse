@@ -1,0 +1,4 @@
+group_label,n_states,n_munis,n_obs_1986_2024,pct_unchanged_1980,pct_unchanged_1991
+Treated (6 Core States),6,2104,82056,55.4,64.4
+Never-Treated Controls (8 States),8,1574,61386,58.3,71.3
+Placebo (Ceará),1,184,7176,59.8,93.5

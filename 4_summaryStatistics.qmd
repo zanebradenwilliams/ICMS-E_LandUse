@@ -1,0 +1,1405 @@
+---
+title: "4. Summary Statistics & Initial Checks"
+author: "Zane Williams"
+format: html
+execute:
+  eval: false
+---
+
+# 4. Summary Statistics & Initial Checks
+
+This Quarto document performs initial integrity audits, descriptive summary statistics, border-stability comparisons, and exploratory visualizations on the harmonized municipality-year panels produced in `3. Final Data Harmonization` (`data/analysis/`). All checks align with the **15-state MapBiomas Collection 11 study scope** (6 core treated states with raw ICMS-E data: PR, MG, RS, PE, MS, RJ; 8 non-Amazon never-treated control states: MA, RN, PB, AL, SE, BA, ES, SC; and Ceará as a non-municipal-UC placebo; excluding AM, RR, DF, Fernando de Noronha, and non-core treated states).
+
+Code was written with AI assistance from Gemini 4 Neon.
+
+**Reproducibility note:** This notebook is pure R (`tidyverse`, `scales`, `knitr`, `sf`, `geobr`, `fixest`). It reads directly from `data/analysis/` and exports publication-ready figures (`output/figures/`, both 300-dpi `.png` and vector `.pdf`) and summary tables (`output/tables/`, both `.csv` and LaTeX `.tex` for direct `\input{}`).
+
+---
+
+## Libraries, Color Palette & Theme Setup
+
+**Overview:**
+
+1. Load core R packages (`tidyverse`, `scales`, `knitr`, `sf`, `geobr`, `fixest`) and create output directories (`output/figures/`, `output/tables/`, and `data/raw/geospatial/`).
+2. Define the project's custom 6-color palette (primary forest greens and secondary burnt oranges), a clean `ggplot2` theme (`theme_icmse()`), and a dual-format figure exporter (`save_fig()`).
+3. Verify that all required harmonized CSV inputs from `3. Final Data Harmonization` exist in `data/analysis/`.
+
+```{r}
+#| label: sum-setup
+
+library(tidyverse)
+library(scales)
+library(knitr)
+library(sf)
+library(geobr)
+library(fixest)
+
+# Directories (aligned with 3. Final Data Harmonization)
+ANALYSIS_DIR <- "data/analysis"
+RAW_GEO_DIR  <- "data/raw/geospatial"
+FIG_DIR      <- "output/figures"
+TAB_DIR      <- "output/tables"
+
+dir.create(RAW_GEO_DIR, recursive = TRUE, showWarnings = FALSE)
+dir.create(FIG_DIR, recursive = TRUE, showWarnings = FALSE)
+dir.create(TAB_DIR, recursive = TRUE, showWarnings = FALSE)
+
+# Verify required harmonized inputs from Notebook 3
+required_files <- c(
+  "state_institutional_classification.csv",
+  "master_muni_year_panel_1986_2024.csv",
+  "spec3_iv_2sls_all_uc.csv",
+  "spec3_iv_2sls_all_uc_unchanged1991.csv",
+  "pa_coverage_by_tier_sphere_6states.csv"
+)
+missing_files <- required_files[!file.exists(file.path(ANALYSIS_DIR, required_files))]
+if (length(missing_files) > 0L) {
+  stop(
+    "Missing required files in ", ANALYSIS_DIR, ":\n  - ",
+    paste(missing_files, collapse = "\n  - ")
+  )
+}
+
+# Project Color Palette
+PAL <- c(
+  primary         = "#1A3E28",
+  primary_dark    = "#0C1E14",
+  primary_light   = "#508858",
+  secondary       = "#C95C1D",
+  secondary_dark  = "#6D300D",
+  secondary_light = "#FFB48B"
+)
+
+# Consistent publication-ready ggplot2 theme
+theme_icmse <- function(base_size = 11) {
+  theme_minimal(base_size = base_size) +
+    theme(
+      plot.title       = element_text(face = "bold", color = PAL[["primary_dark"]], size = base_size + 2),
+      plot.subtitle    = element_text(color = "#3A4A40", size = base_size - 0.5, margin = margin(b = 8)),
+      plot.caption     = element_text(color = "#5A6A60", size = base_size - 2, hjust = 0),
+      axis.title       = element_text(face = "bold", color = PAL[["primary_dark"]]),
+      axis.text        = element_text(color = "#2C3A32"),
+      panel.grid.minor = element_blank(),
+      panel.grid.major = element_line(color = "#E5EAE6", linewidth = 0.35),
+      legend.position  = "bottom",
+      legend.title     = element_text(face = "bold", color = PAL[["primary_dark"]]),
+      strip.background = element_rect(fill = "#EEF3EF", color = NA),
+      strip.text       = element_text(face = "bold", color = PAL[["primary_dark"]])
+    )
+}
+
+theme_set(theme_icmse())
+
+# Export helper: saves both 300-dpi PNG and vector PDF for LaTeX
+save_fig <- function(plot_obj, stem, width = 8.5, height = 4.8) {
+  ggsave(file.path(FIG_DIR, paste0(stem, ".png")), plot_obj, width = width, height = height, dpi = 300)
+  ggsave(file.path(FIG_DIR, paste0(stem, ".pdf")), plot_obj, width = width, height = height, device = "pdf")
+}
+```
+
+---
+
+## 1. Load Harmonized Panels & Initial Integrity Audit
+
+**Overview:**
+
+1. Load `state_institutional_classification.csv`, `master_muni_year_panel_1986_2024.csv` (15-state master panel), `spec3_iv_2sls_all_uc.csv` (6-state 2SLS panel), and `pa_coverage_by_tier_sphere_6states.csv` from `data/analysis/` using `guess_max = Inf` and 7-digit zero-padded `code_muni` keys.
+2. Verify `(code_muni, year)` key uniqueness, confirm zero AM/RR/DF leakage, and summarize sample composition alongside both border-stability benchmarks (`unchanged_1980_2025` for Specs 1–2 and `unchanged_1991_2025` for Spec 3).
+3. Audit missingness rates and numeric range bounds across key outcome, land-stock, protected-area, and fiscal variables.
+
+```{r}
+#| label: sum-load-audit
+
+# 1. Load harmonized panels from Notebook 3
+state_class <- read_csv(
+  file.path(ANALYSIS_DIR, "state_institutional_classification.csv"),
+  col_types = cols(uf_code = col_character(), uf = col_character(), .default = col_guess()),
+  show_col_types = FALSE
+) |>
+  mutate(uf_code = str_pad(uf_code, 2, pad = "0"))
+
+master_panel <- read_csv(
+  file.path(ANALYSIS_DIR, "master_muni_year_panel_1986_2024.csv"),
+  col_types = cols(
+    code_muni = col_character(),
+    uf_code   = col_character(),
+    uf        = col_character(),
+    .default  = col_guess()
+  ),
+  guess_max = Inf,
+  show_col_types = FALSE
+) |>
+  mutate(
+    code_muni = str_pad(code_muni, 7, pad = "0"),
+    year      = as.integer(year),
+    group_label = case_when(
+      has_raw_icms_e_data == 1L      ~ "Treated (6 Core States)",
+      is_never_treated_control == 1L ~ "Never-Treated Controls (8 States)",
+      is_placebo_ce == 1L            ~ "Placebo (Ceará)",
+      TRUE                           ~ "Other"
+    )
+  ) |>
+  filter(group_label != "Other") |>
+  mutate(
+    group_label = factor(
+      group_label,
+      levels = c("Treated (6 Core States)", "Never-Treated Controls (8 States)", "Placebo (Ceará)")
+    )
+  )
+
+s3_panel <- read_csv(
+  file.path(ANALYSIS_DIR, "spec3_iv_2sls_all_uc.csv"),
+  col_types = cols(
+    code_muni = col_character(),
+    uf_code   = col_character(),
+    uf        = col_character(),
+    .default  = col_guess()
+  ),
+  guess_max = Inf,
+  show_col_types = FALSE
+) |>
+  mutate(
+    code_muni = str_pad(code_muni, 7, pad = "0"),
+    year      = as.integer(year)
+  )
+
+pa_tier_sphere <- read_csv(
+  file.path(ANALYSIS_DIR, "pa_coverage_by_tier_sphere_6states.csv"),
+  show_col_types = FALSE
+)
+
+# Key uniqueness & scope assertions
+stopifnot(
+  nrow(master_panel) == nrow(distinct(master_panel, code_muni, year)),
+  nrow(s3_panel)     == nrow(distinct(s3_panel, code_muni, year)),
+  !any(master_panel$uf %in% c("AM", "RR", "DF"))
+)
+
+# Core DiD sample (6 core treated + 8 non-Amazon controls)
+panel_core <- master_panel |>
+  filter(group_label != "Placebo (Ceará)") |>
+  droplevels()
+
+cat(sprintf(
+  "Master panel: %s rows | %s municipalities | Years: %d-%d\n",
+  comma(nrow(master_panel)),
+  comma(n_distinct(master_panel$code_muni)),
+  min(master_panel$year),
+  max(master_panel$year)
+))
+cat(sprintf(
+  "Spec 3 2SLS panel: %s rows | %s municipalities | Years: %d-%d (Unchanged 1991-2025: %s munis)\n",
+  comma(nrow(s3_panel)),
+  comma(n_distinct(s3_panel$code_muni)),
+  min(s3_panel$year),
+  max(s3_panel$year),
+  comma(n_distinct(s3_panel$code_muni[s3_panel$unchanged_1991_2025 == 1L]))
+))
+
+# 2. Sample composition & border-stability audit (1980-2025 & 1991-2025)
+sample_audit <- master_panel |>
+  distinct(code_muni, uf, group_label, unchanged_1980_2025, unchanged_1991_2025) |>
+  group_by(group_label) |>
+  summarise(
+    n_states           = n_distinct(uf),
+    n_munis            = n(),
+    n_obs_1986_2024    = n() * length(unique(master_panel$year)),
+    pct_unchanged_1980 = round(100 * mean(unchanged_1980_2025 == 1L, na.rm = TRUE), 1),
+    pct_unchanged_1991 = round(100 * mean(unchanged_1991_2025 == 1L, na.rm = TRUE), 1),
+    .groups            = "drop"
+  )
+
+write_csv(sample_audit, file.path(TAB_DIR, "table1a_sample_composition.csv"))
+writeLines(
+  kable(
+    sample_audit,
+    format    = "latex",
+    booktabs  = TRUE,
+    col.names = c("Sample Group", "States", "Munis", "Obs (1986--2024)", "Unchanged 1980 (\\%)", "Unchanged 1991 (\\%)"),
+    caption   = "15-State Study Sample Composition and AMC Border Stability",
+    label     = "tab:sample_composition"
+  ),
+  file.path(TAB_DIR, "table1a_sample_composition.tex")
+)
+kable(sample_audit, caption = "Table 1A. 15-State Study Sample Composition and AMC Border Stability")
+
+# 3. Missingness & bounds audit on key core-panel variables
+audit_vars <- c(
+  "delta_l_share", "conversion_km2", "regrowth_km2",
+  "u_unprotected_lag1_share", "u_protected_lag1_share",
+  "uc_all_share", "muni_area_km2", "icms_real_2025_brl", "gdp_real_2025_brl"
+)
+
+integrity_tbl <- map_dfr(audit_vars, function(v) {
+  x <- panel_core[[v]]
+  fin <- x[is.finite(x)]
+  tibble(
+    variable   = v,
+    n_non_na   = length(fin),
+    pct_na     = round(100 * mean(!is.finite(x)), 2),
+    min_val    = if (length(fin) > 0L) min(fin) else NA_real_,
+    p50_val    = if (length(fin) > 0L) median(fin) else NA_real_,
+    max_val    = if (length(fin) > 0L) max(fin) else NA_real_,
+    n_negative = sum(fin < 0)
+  )
+})
+
+kable(integrity_tbl, digits = 4, caption = "Table 1B. Core Panel Integrity, Missingness, and Range Bounds")
+```
+
+---
+
+## 2. Table 1 — Summary Statistics (Percentage-Scaled & LaTeX-Ready)
+
+**Overview:**
+
+1. Scale all land-cover and protected-area shares (`delta_l_share`, `u_unprotected_lag1_share`, `u_protected_lag1_share`, `uc_all_share`) to **percentages** (0–100) and fiscal aggregates (`icms_real_2025_brl`, `gdp_real_2025_brl`, `icms_e_uc_real_2025_brl`) to **millions of constant 2025 BRL** so Table 1 matches Section 2 prose directly.
+2. Compute descriptive statistics ($N$, Mean, SD, P25, Median, P75) across all Section 2 variables for the 15-state panel (6 Core Treated, 8 Non-Amazon Controls, and Ceará Placebo) plus the Specification 3 2SLS panel ($\rho_{i,t}^{\text{share}}$, $Z_{i,t}^{\text{weighted}}$, and robustness variants).
+3. Export publication-ready `.csv` and LaTeX `.tex` (`output/tables/table1_summary_statistics.tex`) tables alongside the 6-state treated summary table.
+
+```{r}
+#| label: sum-tables
+
+# Helper to summarize a named list of numeric columns
+summarize_panel_vars <- function(df, var_labels, group_col = NULL) {
+  keep_cols <- names(var_labels)
+  long_df <- if (is.null(group_col)) {
+    df |>
+      select(all_of(keep_cols)) |>
+      pivot_longer(everything(), names_to = "var_key", values_to = "value") |>
+      mutate(sample_arm = "Spec 3 (6 Core States, Post-Enactment)")
+  } else {
+    df |>
+      select(sample_arm = all_of(group_col), all_of(keep_cols)) |>
+      pivot_longer(-sample_arm, names_to = "var_key", values_to = "value")
+  }
+
+  long_df |>
+    filter(is.finite(value)) |>
+    group_by(var_key, sample_arm) |>
+    summarise(
+      N      = n(),
+      Mean   = mean(value),
+      SD     = sd(value),
+      P25    = quantile(value, 0.25),
+      Median = median(value),
+      P75    = quantile(value, 0.75),
+      .groups = "drop"
+    ) |>
+    mutate(
+      Variable = unname(var_labels[var_key]),
+      var_key  = factor(var_key, levels = keep_cols)
+    ) |>
+    arrange(var_key, sample_arm) |>
+    select(Variable, Sample = sample_arm, N, Mean, SD, P25, Median, P75)
+}
+
+# 1. Panel A: 15-state master panel variables (percentages & M 2025 BRL)
+master_scaled <- master_panel |>
+  transmute(
+    group_label,
+    delta_l_pct         = 100 * delta_l_share,
+    u_unprot_lag1_pct   = 100 * u_unprotected_lag1_share,
+    u_prot_lag1_pct     = 100 * u_protected_lag1_share,
+    uc_all_pct          = 100 * uc_all_share,
+    muni_area_km2       = muni_area_km2,
+    icms_real_M         = icms_real_2025_brl / 1e6,
+    gdp_real_M          = gdp_real_2025_brl / 1e6
+  )
+
+master_var_labels <- c(
+  delta_l_pct       = "Land Use Conversion (% of Muni Area)",
+  u_unprot_lag1_pct = "Lagged Unprotected Undeveloped Land (%)",
+  u_prot_lag1_pct   = "Lagged Protected Undeveloped Land (%)",
+  uc_all_pct        = "Conservation Unit Coverage (%)",
+  muni_area_km2     = "Municipal Area (km2)",
+  icms_real_M       = "Total Municipal ICMS (M 2025 BRL)",
+  gdp_real_M        = "Municipal GDP (M 2025 BRL)"
+)
+
+tab1_panel_a <- summarize_panel_vars(master_scaled, master_var_labels, group_col = "group_label")
+
+# 2. Panel B: Specification 3 2SLS variables (transfers, rho, and shift-share IVs)
+s3_scaled <- s3_panel |>
+  transmute(
+    icms_e_uc_real_M        = icms_e_uc_real_2025_brl / 1e6,
+    rho_uc_share_norm       = rho_uc_share_norm,
+    rho_uc_share_norm_w99   = rho_uc_share_norm_w99,
+    rho_uc_share_norm_log1p = rho_uc_share_norm_log1p,
+    z_uc_weighted_share     = z_uc_weighted_share,
+    z_uc_all_share          = z_uc_all_share,
+    z_uc_noapa_share        = z_uc_noapa_share
+  )
+
+s3_var_labels <- c(
+  icms_e_uc_real_M        = "UC ICMS-E Transfer (M 2025 BRL)",
+  rho_uc_share_norm       = "Fiscal Salience (rho_share, Raw)",
+  rho_uc_share_norm_w99   = "Fiscal Salience (rho_share, W99)",
+  rho_uc_share_norm_log1p = "Fiscal Salience (log(1 + rho_share))",
+  z_uc_weighted_share     = "Shift-Share IV (Z_weighted)",
+  z_uc_all_share          = "Shift-Share IV (Z_unweighted)",
+  z_uc_noapa_share        = "Shift-Share IV (Z_no-APA)"
+)
+
+tab1_panel_b <- summarize_panel_vars(s3_scaled, s3_var_labels, group_col = NULL)
+
+table1_full <- bind_rows(tab1_panel_a, tab1_panel_b)
+
+write_csv(table1_full, file.path(TAB_DIR, "table1_summary_statistics.csv"))
+writeLines(
+  kable(
+    table1_full,
+    format   = "latex",
+    booktabs = TRUE,
+    digits   = 3,
+    caption  = "Summary Statistics: 15-State Study Panel (1986--2024) and Specification 3 2SLS Sample",
+    label    = "tab:summary_stats"
+  ),
+  file.path(TAB_DIR, "table1_summary_statistics.tex")
+)
+kable(table1_full, digits = 3, caption = "Table 1. Summary Statistics (15-State Panel and Specification 3 2SLS Sample)")
+
+# 3. State-level coverage table for the 6 core treated states
+s3_by_uf <- s3_panel |>
+  group_by(uf) |>
+  summarise(
+    s3_munis      = n_distinct(code_muni),
+    s3_obs        = n(),
+    s3_years      = paste0(min(year), "-", max(year)),
+    mean_rho_w99  = mean(rho_uc_share_norm_w99, na.rm = TRUE),
+    mean_z_weight = mean(z_uc_weighted_share, na.rm = TRUE),
+    .groups       = "drop"
+  )
+
+state_summary <- panel_core |>
+  filter(has_raw_icms_e_data == 1L) |>
+  group_by(uf, enact_year, baseline_year) |>
+  summarise(
+    total_munis   = n_distinct(code_muni),
+    mean_conv_pct = 100 * mean(delta_l_share, na.rm = TRUE),
+    .groups       = "drop"
+  ) |>
+  left_join(s3_by_uf, by = "uf") |>
+  arrange(enact_year, uf)
+
+write_csv(state_summary, file.path(TAB_DIR, "table2_treated_states_summary.csv"))
+kable(
+  state_summary,
+  digits  = 3,
+  caption = "Table 2. Core Treated States: Enactment Year, Conversion, Spec 3 Coverage, and Instrument Means"
+)
+```
+
+---
+
+## 3. Figure 1 — Study States Map (Section 2)
+
+**Overview:**
+
+1. Load simplified Brazilian state boundaries via `geobr::read_state(year = 2020, simplified = TRUE)` (cached locally to `data/raw/geospatial/br_states_2020_simplified.gpkg` so subsequent runs require zero API calls).
+2. Join `state_institutional_classification.csv` by 2-digit `uf_code` and map all 27 federative units onto the four-category green/orange scheme (green = ICMS-E enacted, orange = no ICMS-E; dark = studied, light = not studied), with black state borders.
+3. Nudge `AC` off its southern border, mark Ceará as `CE*` (placebo), pull cramped coastal state labels (`RN`, `PB`, `PE`, `AL`, `SE`, `ES`, `RJ`) out horizontally with black leader segments, stack the legend vertically in the bottom-left, and export `.png`, `.pdf`, and a standalone LaTeX source caption (`output/figures/fig1_study_states_map_caption.tex`).
+
+```{r}
+#| label: sum-fig1-study-map
+#| fig-width: 7.5
+#| fig-height: 6.4
+
+states_gpkg <- file.path(RAW_GEO_DIR, "br_states_2020_simplified.gpkg")
+if (!file.exists(states_gpkg)) {
+  states_dl <- geobr::read_state(year = 2020, simplified = TRUE, showProgress = FALSE)
+  sf::st_write(states_dl, states_gpkg, delete_dsn = TRUE, quiet = TRUE)
+}
+
+states_sf <- sf::st_read(states_gpkg, quiet = TRUE) |>
+  mutate(uf_code = sprintf("%02d", as.integer(code_state))) |>
+  left_join(state_class, by = "uf_code") |>
+  mutate(
+    map_role = case_when(
+      sample_role == "treated_raw_data_6"    ~ "ICMS-E (studied)",
+      treated == 1L                          ~ "ICMS-E (not studied)",
+      sample_role == "never_treated_control" ~ "No ICMS-E (studied)",
+      TRUE                                   ~ "No ICMS-E (not studied)"
+    ),
+    map_role = factor(
+      map_role,
+      levels = c(
+        "ICMS-E (studied)",
+        "ICMS-E (not studied)",
+        "No ICMS-E (studied)",
+        "No ICMS-E (not studied)"
+      )
+    )
+  )
+
+# Compute interior label points safely without hardcoding geometry column name
+label_pts <- suppressWarnings(sf::st_point_on_surface(sf::st_make_valid(states_sf)))
+coords <- sf::st_coordinates(label_pts)
+
+# Coastal states whose labels do not fit cleanly inside polygons -> horizontal callouts
+callout_specs <- tribble(
+  ~uf,  ~x_anchor, ~y_anchor, ~x_end,
+  "RN",   -36.20,    -5.75,   -33.20,
+  "PB",   -36.20,    -7.05,   -33.20,
+  "PE",   -36.00,    -8.35,   -33.20,
+  "AL",   -36.30,    -9.60,   -33.20,
+  "SE",   -37.30,   -10.75,   -33.20,
+  "ES",   -40.50,   -19.60,   -37.80,
+  "RJ",   -42.30,   -22.35,   -39.50
+)
+
+label_interior <- sf::st_drop_geometry(states_sf) |>
+  mutate(
+    lon = coords[, 1],
+    lat = coords[, 2],
+    # Nudge Acre slightly north so the label clears its southern border
+    lat = if_else(uf == "AC", lat + 0.45, lat),
+    label_txt = if_else(uf == "CE", "CE*", uf),
+    txt_col = if_else(
+      map_role %in% c("ICMS-E (studied)", "No ICMS-E (studied)"),
+      "#FFFFFF",
+      PAL[["primary_dark"]]
+    )
+  ) |>
+  filter(!(uf %in% c("DF", callout_specs$uf)))
+
+fig1 <- ggplot(states_sf) +
+  geom_sf(aes(fill = map_role), color = "#000000", linewidth = 0.30) +
+  geom_text(
+    data = label_interior,
+    aes(x = lon, y = lat, label = label_txt, color = txt_col),
+    size = 2.9, fontface = "bold", show.legend = FALSE
+  ) +
+  geom_segment(
+    data = callout_specs,
+    aes(x = x_anchor, y = y_anchor, xend = x_end, yend = y_anchor),
+    color = "#000000", linewidth = 0.40
+  ) +
+  geom_text(
+    data = callout_specs,
+    aes(x = x_end + 0.35, y = y_anchor, label = uf),
+    color = "#000000", size = 2.9, fontface = "bold", hjust = 0
+  ) +
+  scale_color_identity() +
+  scale_fill_manual(values = c(
+    "ICMS-E (studied)"        = PAL[["primary"]],
+    "ICMS-E (not studied)"    = PAL[["primary_light"]],
+    "No ICMS-E (studied)"     = PAL[["secondary"]],
+    "No ICMS-E (not studied)" = PAL[["secondary_light"]]
+  )) +
+  coord_sf(xlim = c(-76.0, -30.5), ylim = c(-34.2, 5.6), expand = FALSE, datum = NA) +
+  guides(fill = guide_legend(ncol = 1)) +
+  labs(
+    title    = "ICMS-E Adoption in Brazilian States",
+    subtitle = NULL,
+    fill     = NULL,
+    caption  = NULL
+  ) +
+  theme_icmse() +
+  theme(
+    axis.title            = element_blank(),
+    axis.text             = element_blank(),
+    panel.grid.major      = element_blank(),
+    legend.position       = "inside",
+    legend.position.inside = c(0.02, 0.05),
+    legend.justification  = c(0, 0),
+    legend.background     = element_rect(fill = "#FFFFFF", color = NA),
+    legend.key.height     = unit(0.45, "cm"),
+    legend.text           = element_text(size = 9.5)
+  )
+
+save_fig(fig1, "fig1_study_states_map", width = 7.5, height = 6.4)
+
+# Export standalone LaTeX source note for \input{} inside the paper's figure environment
+fig1_caption_tex <- c(
+  "\\par\\vspace{0.35em}",
+  "\\begin{minipage}{\\linewidth}",
+  "\\footnotesize",
+  "\\textit{Notes:} State boundaries from IBGE (2020) via \\texttt{geobr} \\citep{pereira_geobr_2024}; ICMS-E enactment classification from \\citet{https://doi.org/10.1002/eet.1760}. Dark green denotes ICMS-E states in the main study sample; light green denotes ICMS-E states excluded from the main sample; dark orange denotes never-treated control states in the study sample; light orange denotes excluded never-treated units (Amazonas, Roraima, and Distrito Federal). *Cear\\'{a} (CE*) operates a solid-waste-only ICMS-E with no protected-area criterion and is included as a placebo test.",
+  "\\end{minipage}"
+)
+writeLines(fig1_caption_tex, file.path(FIG_DIR, "fig1_study_states_map_caption.tex"))
+
+fig1
+```
+
+---
+
+## 4. Figure 2 — Annual Land-Cover Conversion Trends
+
+**Overview:**
+
+1. Aggregate annual mean gross land use conversion (`delta_l_share`, expressed as a percentage of municipal area) separately for the studied ICMS-E and non-ICMS-E states (1986–2024).
+2. Plot the annual time series from `0%` upward with black axis lines, long-dashed horizontal grid lines at `0.5%`, `1.0%`, and `1.5%` (zero vertical grid lines), and solid dark-grey vertical lines marking each studied state's ICMS-E enactment year (`PR`, `MG`, `RS`, `PE`, `MS`, `RJ`), labeled to the right of each line at a 45° clockwise-from-north angle.
+3. Arrange the legend into three evenly spaced, centered columns (Treatment mean/CI stacked, Control mean/CI stacked, and `State ICMS-E adoption year` on the right), and export `.png`, `.pdf`, and a standalone LaTeX source note (`output/figures/fig2_annual_conversion_trends_caption.tex`).
+
+```{r}
+#| label: sum-fig2-trends
+#| fig-width: 8.5
+#| fig-height: 5.1
+
+trends_df <- panel_core |>
+  filter(is.finite(delta_l_share)) |>
+  group_by(year, group_label) |>
+  summarise(
+    n_obs     = n(),
+    mean_conv = 100 * mean(delta_l_share),
+    se_conv   = if_else(n_obs > 1L, 100 * sd(delta_l_share) / sqrt(n_obs), 0),
+    ci_lo     = pmax(0, mean_conv - 1.96 * se_conv),
+    ci_hi     = mean_conv + 1.96 * se_conv,
+    .groups   = "drop"
+  ) |>
+  mutate(
+    line_key = if_else(group_label == "Treated (6 Core States)", "ICMS-E (studied)", "No ICMS-E (studied)"),
+    ci_key   = if_else(group_label == "Treated (6 Core States)", "ICMS-E 95% CI", "No ICMS-E 95% CI")
+  )
+
+# Enactment years for the 6 studied ICMS-E states (all labeled strictly to the right of each line)
+adopt_lines <- state_class |>
+  filter(sample_role == "treated_raw_data_6") |>
+  select(uf, enact_year) |>
+  arrange(enact_year) |>
+  mutate(
+    x_lbl     = enact_year + 0.14,
+    vline_key = "State ICMS-E adoption year"
+  )
+
+leg_order <- c(
+  "ICMS-E (studied)",
+  "ICMS-E 95% CI",
+  "No ICMS-E (studied)",
+  "No ICMS-E 95% CI"
+)
+
+fig2 <- ggplot(trends_df, aes(x = year)) +
+  geom_vline(
+    data = adopt_lines,
+    aes(xintercept = enact_year, linetype = vline_key),
+    color = "#595959", linewidth = 0.45,
+    inherit.aes = FALSE
+  ) +
+  geom_ribbon(
+    aes(ymin = ci_lo, ymax = ci_hi, fill = ci_key, group = group_label),
+    alpha = 0.30, color = NA
+  ) +
+  geom_line(
+    aes(y = mean_conv, color = line_key, group = group_label),
+    linewidth = 1.05
+  ) +
+  geom_point(
+    aes(y = mean_conv, color = line_key, group = group_label),
+    size = 1.8
+  ) +
+  geom_text(
+    data = adopt_lines,
+    aes(x = x_lbl, y = 1.56, label = uf),
+    angle = 45, hjust = 0, vjust = 1,
+    color = "#404040", size = 2.3, fontface = "bold",
+    inherit.aes = FALSE
+  ) +
+  scale_color_manual(
+    name     = NULL,
+    limits   = leg_order,
+    breaks   = leg_order,
+    drop     = FALSE,
+    na.value = "transparent",
+    values   = c(
+      "ICMS-E (studied)"    = PAL[["primary"]],
+      "ICMS-E 95% CI"       = "transparent",
+      "No ICMS-E (studied)" = PAL[["secondary"]],
+      "No ICMS-E 95% CI"    = "transparent"
+    )
+  ) +
+  scale_fill_manual(
+    name     = NULL,
+    limits   = leg_order,
+    breaks   = leg_order,
+    drop     = FALSE,
+    na.value = "transparent",
+    values   = c(
+      "ICMS-E (studied)"    = "transparent",
+      "ICMS-E 95% CI"       = PAL[["primary_light"]],
+      "No ICMS-E (studied)" = "transparent",
+      "No ICMS-E 95% CI"    = PAL[["secondary_light"]]
+    )
+  ) +
+  scale_linetype_manual(
+    name   = NULL,
+    values = c("State ICMS-E adoption year" = "solid")
+  ) +
+  scale_x_continuous(
+    breaks = seq(1990, 2020, by = 5),
+    expand = expansion(mult = c(0.02, 0.02))
+  ) +
+  scale_y_continuous(
+    breaks = c(0, 0.5, 1.0, 1.5),
+    limits = c(0, 1.66),
+    expand = expansion(mult = c(0, 0.02)),
+    labels = function(x) sprintf("%.1f%%", x)
+  ) +
+  guides(
+    color    = guide_legend(nrow = 2, byrow = FALSE, order = 1),
+    fill     = guide_legend(nrow = 2, byrow = FALSE, order = 1),
+    linetype = guide_legend(ncol = 1, order = 2)
+  ) +
+  labs(
+    title    = "Mean Land Use Development Rate in Studied Brazilian Municipalities",
+    subtitle = "Conversion from forested and naturally vegetated land to agricultural and non-vegetated land (1986–2024)",
+    x        = "Year",
+    y        = "Annual Land Use Conversion (% of Municipal Area)",
+    caption  = NULL
+  ) +
+  theme_icmse() +
+  theme(
+    panel.grid.major.y   = element_line(color = "#CBD5E1", linetype = "longdash", linewidth = 0.40),
+    panel.grid.major.x   = element_blank(),
+    panel.grid.minor     = element_blank(),
+    axis.line            = element_line(color = "#000000", linewidth = 0.55),
+    axis.ticks           = element_line(color = "#000000", linewidth = 0.45),
+    axis.ticks.length    = unit(0.14, "cm"),
+    legend.position      = "bottom",
+    legend.box           = "horizontal",
+    legend.justification = "center",
+    legend.box.just      = "center",
+    legend.margin        = margin(0, 0, 0, 0),
+    legend.spacing.x     = unit(20, "pt"),
+    legend.key.spacing.x = unit(20, "pt"),
+    legend.key.spacing.y = unit(4, "pt"),
+    legend.key.height    = unit(0.45, "cm"),
+    legend.key.width     = unit(0.65, "cm"),
+    legend.key           = element_rect(fill = "transparent", color = NA)
+  )
+
+save_fig(fig2, "fig2_annual_conversion_trends", width = 8.5, height = 5.1)
+
+# Export standalone LaTeX source note for \input{} inside the paper's figure environment
+n_muni_core <- scales::comma(n_distinct(panel_core$code_muni))
+fig2_caption_tex <- c(
+  "\\par\\vspace{0.35em}",
+  "\\begin{minipage}{\\linewidth}",
+  "\\footnotesize",
+  paste0(
+    "\\textit{Notes:} Lines plot unweighted annual municipal means of gross land use conversion ",
+    "($\\Delta L_{i,t}$, expressed as a percentage of total municipal area) across the ", n_muni_core,
+    " municipalities in the 6 studied ICMS-E states and 8 never-treated non-Amazon control states (1986--2024), ",
+    "with shaded bands denoting 95\\% confidence intervals. Solid grey vertical lines indicate legal ICMS-E ",
+    "adoption years for the six studied adopting states \\citep{[https://doi.org/10.1002/eet.1760](https://doi.org/10.1002/eet.1760)}: ",
+    "Paran\\'{a} (PR, 1992), Minas Gerais (MG, 1997), Rio Grande do Sul (RS, 1998), Pernambuco (PE, 2001), ",
+    "Mato Grosso do Sul (MS, 2002), and Rio de Janeiro (RJ, 2009). Land cover transitions are extracted from ",
+    "MapBiomas Brazil Collection 11 (30m Landsat; forest plantations/\\textit{Silvicultura} grouped with ",
+    "agricultural/developed uses) overlaid with IBGE (2025) municipal boundaries via \\texttt{geobr} ",
+    "\\citep{pereira_geobr_2024}."
+  ),
+  "\\end{minipage}"
+)
+writeLines(fig2_caption_tex, file.path(FIG_DIR, "fig2_annual_conversion_trends_caption.tex"))
+
+fig2
+```
+
+---
+
+## 5. Figure 3 — Raw Event-Time Means Around ICMS-E Enactment
+
+**Overview:**
+
+1. Compute each treated municipality's annual land use conversion relative to its own state enactment year ($\Delta L_{i,t} - \Delta L_{i,0}$, in % of municipal area) across the 6 studied ICMS-E states over $t \in [-8, +10]$.
+2. Plot the unweighted mean change and 95% confidence band with a solid black horizontal axis line at $\Delta = 0$, a black vertical y-axis line, long-dashed vertical grid lines at even event years ($-8, -6, -4, -2, 2, 4, 6, 8, 10$; zero horizontal grid lines), and a solid dark-grey vertical reference line at $t = 0$.
+3. Place the two legend items (`ICMS-E (studied)` line and `ICMS-E 95% CI` band) side by side below the plot, render italicized *t* in the subtitle via R `expression()`, omit the in-image caption, and export `.png`, `.pdf`, and a standalone LaTeX source note (`output/figures/fig3_event_time_raw_means_caption.tex`).
+
+```{r}
+#| label: sum-fig3-event-time
+#| fig-width: 8.5
+#| fig-height: 5.0
+
+event_base <- panel_core |>
+  filter(has_raw_icms_e_data == 1L, event_time == 0L, is.finite(delta_l_share)) |>
+  select(code_muni, delta_t0 = delta_l_share)
+
+stopifnot(nrow(event_base) == n_distinct(event_base$code_muni))
+
+event_raw <- panel_core |>
+  filter(
+    has_raw_icms_e_data == 1L,
+    !is.na(event_time),
+    is.finite(delta_l_share),
+    event_time >= -8L,
+    event_time <= 10L
+  ) |>
+  inner_join(event_base, by = "code_muni") |>
+  mutate(delta_rel_pct = 100 * (delta_l_share - delta_t0))
+
+event_df <- event_raw |>
+  group_by(event_time) |>
+  summarise(
+    n_obs     = n(),
+    mean_diff = mean(delta_rel_pct),
+    se_diff   = if_else(n_obs > 1L, sd(delta_rel_pct) / sqrt(n_obs), 0),
+    ci_lo     = mean_diff - 1.96 * se_diff,
+    ci_hi     = mean_diff + 1.96 * se_diff,
+    .groups   = "drop"
+  ) |>
+  mutate(
+    line_key = "ICMS-E (studied)",
+    ci_key   = "ICMS-E 95% CI"
+  )
+
+leg_order    <- c("ICMS-E (studied)", "ICMS-E 95% CI")
+vgrid_breaks <- setdiff(seq(-8, 10, by = 2), 0)
+
+# Clean y-axis breaks guaranteed to include 0 and enclose the full CI band
+y_lo_raw  <- min(event_df$ci_lo, 0, na.rm = TRUE)
+y_hi_raw  <- max(event_df$ci_hi, 0, na.rm = TRUE)
+y_span    <- max(y_hi_raw - y_lo_raw, 0.1)
+y_step    <- case_when(
+  y_span <= 0.45 ~ 0.1,
+  y_span <= 1.00 ~ 0.2,
+  TRUE           ~ 0.5
+)
+y_min_brk <- floor(y_lo_raw / y_step) * y_step
+y_max_brk <- ceiling(y_hi_raw / y_step) * y_step
+y_breaks  <- round(seq(y_min_brk, y_max_brk, by = y_step), 6)
+
+fig3 <- ggplot(event_df, aes(x = event_time)) +
+  geom_vline(
+    xintercept = vgrid_breaks,
+    color = "#CBD5E1", linetype = "longdash", linewidth = 0.40
+  ) +
+  geom_vline(xintercept = 0, color = "#595959", linewidth = 0.45) +
+  geom_hline(yintercept = 0, color = "#000000", linewidth = 0.55) +
+  geom_ribbon(
+    aes(ymin = ci_lo, ymax = ci_hi, fill = ci_key),
+    alpha = 0.30, color = NA, group = 1
+  ) +
+  geom_line(
+    aes(y = mean_diff, color = line_key),
+    linewidth = 1.05, group = 1
+  ) +
+  geom_point(
+    aes(y = mean_diff, color = line_key),
+    size = 1.8
+  ) +
+  scale_color_manual(
+    name     = NULL,
+    limits   = leg_order,
+    breaks   = leg_order,
+    drop     = FALSE,
+    na.value = "transparent",
+    values   = c(
+      "ICMS-E (studied)" = PAL[["primary"]],
+      "ICMS-E 95% CI"    = "transparent"
+    )
+  ) +
+  scale_fill_manual(
+    name     = NULL,
+    limits   = leg_order,
+    breaks   = leg_order,
+    drop     = FALSE,
+    na.value = "transparent",
+    values   = c(
+      "ICMS-E (studied)" = "transparent",
+      "ICMS-E 95% CI"    = PAL[["primary_light"]]
+    )
+  ) +
+  scale_x_continuous(
+    breaks = seq(-8, 10, by = 2),
+    expand = expansion(mult = c(0.02, 0.02))
+  ) +
+  scale_y_continuous(
+    breaks = y_breaks,
+    expand = expansion(mult = c(0.03, 0.03)),
+    labels = function(x) if_else(abs(x) < 1e-9, "0.0%", sprintf("%+.1f%%", x))
+  ) +
+  coord_cartesian(ylim = c(y_min_brk, y_max_brk)) +
+  guides(
+    color = guide_legend(nrow = 1, order = 1),
+    fill  = guide_legend(nrow = 1, order = 1)
+  ) +
+  labs(
+    title    = "Mean Land Use Development Rate Relative to ICMS-E Enactment",
+    subtitle = expression(
+      "Change in annual conversion rate (natural vegetation to agricultural/non-vegetated) relative to enactment (" * italic(t) * " = 0)"
+    ),
+    x        = "Years Relative to State Enactment",
+    y        = "Change in Annual Conversion Rate (% of Municipal Area)",
+    caption  = NULL
+  ) +
+  theme_icmse() +
+  theme(
+    panel.grid.major.y   = element_blank(),
+    panel.grid.major.x   = element_blank(),
+    panel.grid.minor     = element_blank(),
+    axis.line.y          = element_line(color = "#000000", linewidth = 0.55),
+    axis.line.x          = element_blank(),
+    axis.ticks.y         = element_line(color = "#000000", linewidth = 0.45),
+    axis.ticks.x         = element_blank(),
+    axis.ticks.length    = unit(0.14, "cm"),
+    legend.position      = "bottom",
+    legend.box           = "horizontal",
+    legend.justification = "center",
+    legend.margin        = margin(0, 0, 0, 0),
+    legend.key.spacing.x = unit(20, "pt"),
+    legend.key.height    = unit(0.45, "cm"),
+    legend.key.width     = unit(0.65, "cm"),
+    legend.key           = element_rect(fill = "transparent", color = NA)
+  )
+
+save_fig(fig3, "fig3_event_time_raw_means", width = 8.5, height = 5.0)
+
+# Export standalone LaTeX source note for \input{} inside the paper's figure environment
+n_muni_event <- scales::comma(n_distinct(event_raw$code_muni))
+fig3_caption_tex <- c(
+  "\\par\\vspace{0.35em}",
+  "\\begin{minipage}{\\linewidth}",
+  "\\footnotesize",
+  paste0(
+    "\\textit{Notes:} Line plots unweighted annual municipal means of the within-municipality change in gross ",
+    "land use conversion relative to the state's ICMS-E enactment year ($\\Delta L_{i,t} - \\Delta L_{i,0}$, ",
+    "as a percentage of total municipal area) across the ", n_muni_event,
+    " municipalities in the 6 studied ICMS-E states over event time $t \\in [-8, +10]$ ",
+    "(Paran\\'{a} enters at $t = -6$ given the 1986 panel start). The shaded band denotes 95\\% confidence ",
+    "intervals (zero at $t = 0$ by construction), the solid black horizontal line marks $\\Delta = 0$, and ",
+    "the solid grey vertical line marks legal enactment ($t = 0$; \\citealp{[https://doi.org/10.1002/eet.1760](https://doi.org/10.1002/eet.1760)}). ",
+    "These are exploratory means unadjusted for calendar-year shocks; formal estimation uses ",
+    "\\citet{callaway_difference--differences_2021}. Land cover transitions come from MapBiomas Brazil ",
+    "Collection 11 (30m Landsat) overlaid with IBGE (2025) municipal boundaries via \\texttt{geobr} ",
+    "\\citep{pereira_geobr_2024}."
+  ),
+  "\\end{minipage}"
+)
+writeLines(fig3_caption_tex, file.path(FIG_DIR, "fig3_event_time_raw_means_caption.tex"))
+
+fig3
+```
+
+---
+
+## 6. Figure 4 — Protected Area Composition: Protection Tiers & Primary Governing Body
+
+**Overview:**
+
+1. Load both `protection_tier` and `governance_sphere` breakdowns from `pa_coverage_by_tier_sphere_6states.csv` (exported in `3. Final Data Harmonization`).
+2. Produce **Figure 4A** (SNUC Protection Tiers) and **Figure 4B** (Primary Governing Body) comparing raw CNUC area shares against statutory Conservation-Factor-weighted shares across the 6 studied ICMS-E states, using a higher-contrast local three-shade green ramp (`#1A3E28`, `#508858`, `#A3CCAA`) stacked darkest-at-bottom to lightest-at-top with borderless bars and solid horizontal grid lines.
+3. Omit subtitles and in-image captions, and export `.png`, vector `.pdf`, and standalone LaTeX source notes defining SNUC, CNUC, and UF (`fig4a_pa_tiers_raw_vs_weighted_caption.tex` and `fig4b_pa_spheres_raw_vs_weighted_caption.tex`).
+
+```{r}
+#| label: sum-fig4-pa-composition
+#| fig-width: 9.0
+#| fig-height: 4.8
+
+# Local high-contrast green ramp for Figure 4 only (old medium -> dark, old light -> mid, new light sage)
+PAL_PA_GREENS <- c(
+  dark  = PAL[["primary"]],       # #1A3E28
+  mid   = PAL[["primary_light"]], # #508858
+  light = "#A3CCAA"
+)
+
+# Shared clean theme tweaks for Figure 4 (solid horizontal grid lines, black axes)
+theme_pa_bars <- function() {
+  theme_icmse() +
+    theme(
+      panel.grid.major.y   = element_line(color = "#CBD5E1", linetype = "solid", linewidth = 0.40),
+      panel.grid.major.x   = element_blank(),
+      panel.grid.minor     = element_blank(),
+      axis.line            = element_line(color = "#000000", linewidth = 0.55),
+      axis.ticks           = element_line(color = "#000000", linewidth = 0.45),
+      axis.ticks.length    = unit(0.14, "cm"),
+      strip.background     = element_blank(),
+      strip.text           = element_text(face = "bold", color = "#000000", size = 10),
+      panel.spacing        = unit(1.2, "lines"),
+      legend.position      = "bottom",
+      legend.justification = "center",
+      legend.margin        = margin(0, 0, 0, 0),
+      legend.key.spacing.x = unit(18, "pt"),
+      legend.key.height    = unit(0.45, "cm"),
+      legend.key.width     = unit(0.55, "cm")
+    )
+}
+
+uf_note_tex <- paste0(
+  "UF denotes Brazil's two-letter federative unit (\\textit{Unidade da Federa\\c{c}\\~{a}o}) abbreviation: ",
+  "MG (Minas Gerais), MS (Mato Grosso do Sul), PE (Pernambuco), PR (Paran\\'{a}), ",
+  "RJ (Rio de Janeiro), and RS (Rio Grande do Sul)."
+)
+
+# Figure 4A: SNUC Protection Tiers (Raw vs. Statutory-Weighted)
+tier_plot_df <- pa_tier_sphere |>
+  filter(breakdown == "protection_tier") |>
+  select(uf, tier = group, `Raw CNUC Area` = raw_pct, `Statutory-Weighted Area` = w_pct) |>
+  pivot_longer(
+    cols      = c(`Raw CNUC Area`, `Statutory-Weighted Area`),
+    names_to  = "measure",
+    values_to = "share_pct"
+  ) |>
+  mutate(
+    measure = factor(measure, levels = c("Raw CNUC Area", "Statutory-Weighted Area")),
+    # Level 1 = bottom (darkest, highest statutory weight) -> Level 3 = top (lightest)
+    tier = factor(
+      tier,
+      levels = c("Strict Protection", "Other Sustainable Use / RPPN", "APA (Sustainable Use)")
+    )
+  )
+
+fig4a <- ggplot(tier_plot_df, aes(x = uf, y = share_pct, fill = tier)) +
+  geom_col(
+    position = position_stack(reverse = TRUE),
+    width = 0.65, color = NA
+  ) +
+  facet_wrap(~ measure) +
+  scale_fill_manual(values = c(
+    "Strict Protection"            = PAL_PA_GREENS[["dark"]],
+    "Other Sustainable Use / RPPN" = PAL_PA_GREENS[["mid"]],
+    "APA (Sustainable Use)"        = PAL_PA_GREENS[["light"]]
+  )) +
+  scale_y_continuous(
+    breaks = seq(0, 100, by = 25),
+    expand = expansion(mult = c(0, 0)),
+    labels = function(x) paste0(x, "%")
+  ) +
+  coord_cartesian(ylim = c(0, 102)) +
+  guides(fill = guide_legend(nrow = 1)) +
+  labs(
+    title    = "Protected Area Composition by SNUC Protection Tier (2024)",
+    subtitle = NULL,
+    x        = "State (UF)",
+    y        = "Share of Protected Area (%)",
+    fill     = NULL,
+    caption  = NULL
+  ) +
+  theme_pa_bars()
+
+save_fig(fig4a, "fig4a_pa_tiers_raw_vs_weighted", width = 9.0, height = 4.8)
+
+fig4a_caption_tex <- c(
+  "\\par\\vspace{0.35em}",
+  "\\begin{minipage}{\\linewidth}",
+  "\\footnotesize",
+  paste0(
+    "\\textit{Notes:} Stacked bars compare cumulative 2024 Conservation Unit (UC) area shares across ",
+    "the six studied ICMS-E states by protection tier under Brazil's National System of Nature ",
+    "Conservation Units (SNUC, \\textit{Sistema Nacional de Unidades de Conserva\\c{c}\\~{a}o}). ",
+    "Left panel shows raw area from the Ministry of the Environment's National Cadaster of Conservation ",
+    "Units (CNUC, \\textit{Cadastro Nacional de Unidades de Conserva\\c{c}\\~{a}o}, March 2025 snapshot); ",
+    "right panel weights each polygon by state statutory Conservation Factors used in $Z_{i,t}^{\\text{weighted}}$ ",
+    "(Rio Grande do Sul = 1.00 flat; Minas Gerais APA = 0.05; Paran\\'{a}, Pernambuco, Mato Grosso do Sul, ",
+    "and Rio de Janeiro APA = 0.10; Strict Protection = 1.00; other Sustainable Use/RPPNs = 0.50). ",
+    uf_note_tex, " Polygons are intersected with IBGE (2025) municipal boundaries via \\texttt{geobr} ",
+    "\\citep{pereira_geobr_2024}."
+  ),
+  "\\end{minipage}"
+)
+writeLines(fig4a_caption_tex, file.path(FIG_DIR, "fig4a_pa_tiers_raw_vs_weighted_caption.tex"))
+
+fig4a
+
+# Figure 4B: Primary Governing Body (Raw vs. Statutory-Weighted)
+sphere_plot_df <- pa_tier_sphere |>
+  filter(breakdown == "governance_sphere", group != "Other/Unknown") |>
+  select(uf, sphere = group, `Raw CNUC Area` = raw_pct, `Statutory-Weighted Area` = w_pct) |>
+  pivot_longer(
+    cols      = c(`Raw CNUC Area`, `Statutory-Weighted Area`),
+    names_to  = "measure",
+    values_to = "share_pct"
+  ) |>
+  mutate(
+    measure = factor(measure, levels = c("Raw CNUC Area", "Statutory-Weighted Area")),
+    # Level 1 = bottom (darkest, focal municipal tier anchored at 0%) -> Level 3 = top (lightest)
+    sphere = factor(sphere, levels = c("Municipal", "State", "Federal"))
+  )
+
+fig4b <- ggplot(sphere_plot_df, aes(x = uf, y = share_pct, fill = sphere)) +
+  geom_col(
+    position = position_stack(reverse = TRUE),
+    width = 0.65, color = NA
+  ) +
+  facet_wrap(~ measure) +
+  scale_fill_manual(values = c(
+    "Municipal" = PAL_PA_GREENS[["dark"]],
+    "State"     = PAL_PA_GREENS[["mid"]],
+    "Federal"   = PAL_PA_GREENS[["light"]]
+  )) +
+  scale_y_continuous(
+    breaks = seq(0, 100, by = 25),
+    expand = expansion(mult = c(0, 0)),
+    labels = function(x) paste0(x, "%")
+  ) +
+  coord_cartesian(ylim = c(0, 102)) +
+  guides(fill = guide_legend(nrow = 1)) +
+  labs(
+    title    = "Protected Area Composition by Primary Governing Body (2024)",
+    subtitle = NULL,
+    x        = "State (UF)",
+    y        = "Share of Protected Area (%)",
+    fill     = NULL,
+    caption  = NULL
+  ) +
+  theme_pa_bars()
+
+save_fig(fig4b, "fig4b_pa_spheres_raw_vs_weighted", width = 9.0, height = 4.8)
+
+fig4b_caption_tex <- c(
+  "\\par\\vspace{0.35em}",
+  "\\begin{minipage}{\\linewidth}",
+  "\\footnotesize",
+  paste0(
+    "\\textit{Notes:} Stacked bars compare cumulative 2024 Conservation Unit (UC) area shares across ",
+    "the six studied ICMS-E states by primary governing body (Municipal, State, and Federal). ",
+    "Left panel shows raw area from the National Cadaster of Conservation Units (CNUC, ",
+    "\\textit{Cadastro Nacional de Unidades de Conserva\\c{c}\\~{a}o}, March 2025 snapshot); ",
+    "right panel applies state statutory Conservation Factors used in $Z_{i,t}^{\\text{weighted}}$. ",
+    uf_note_tex, " Polygons are intersected with IBGE (2025) municipal boundaries via \\texttt{geobr} ",
+    "\\citep{pereira_geobr_2024}."
+  ),
+  "\\end{minipage}"
+)
+writeLines(fig4b_caption_tex, file.path(FIG_DIR, "fig4b_pa_spheres_raw_vs_weighted_caption.tex"))
+
+fig4b
+```
+
+---
+
+## 7. Figure 5 — UC ICMS-E Relative to Pre-Treatment-Predicted Total ICMS ($\rho_{i,t}^{\text{share}}$) by State
+
+**Overview:**
+
+1. Filter `spec3_iv_2sls_all_uc.csv` to positive-transfer observations (`rho_uc_share_norm > 0`) across the 6 studied ICMS-E states, using the unwinsorized measure of UC ICMS-E relative to pre-treatment-predicted total ICMS.
+2. Plot opaque horizontal boxplots on a $\log_{10}$ x-axis ordered by state median—keeping grid lines strictly behind the boxes—with uniform $10^k$ power-of-10 ticks, black axis lines, and strictly green ICMS-E styling.
+3. Omit the subtitle and in-image caption, and export `.png`, vector `.pdf`, and a standalone LaTeX source note (`output/figures/fig5_rho_by_state_caption.tex`).
+
+```{r}
+#| label: sum-fig5-rho-state
+#| fig-width: 8.5
+#| fig-height: 4.6
+
+rho_df <- s3_panel |>
+  filter(is.finite(rho_uc_share_norm), rho_uc_share_norm > 0)
+
+# Clean integer power-of-10 breaks guaranteed to include 10^0
+log_min <- floor(log10(min(rho_df$rho_uc_share_norm)))
+log_max <- ceiling(log10(max(rho_df$rho_uc_share_norm)))
+if ((log_max - log_min) > 6L) {
+  x_exps <- seq(2L * floor(log_min / 2), 2L * ceiling(log_max / 2), by = 2L)
+} else {
+  x_exps <- seq(log_min, log_max, by = 1L)
+}
+x_breaks <- 10^x_exps
+
+fmt_log_labels <- function(x) {
+  exps <- suppressWarnings(round(log10(x)))
+  parse(text = ifelse(is.finite(exps), sprintf("10^%d", exps), "''"))
+}
+
+fig5 <- ggplot(
+  rho_df,
+  aes(
+    x = rho_uc_share_norm,
+    y = reorder(uf, rho_uc_share_norm, FUN = median)
+  )
+) +
+  geom_boxplot(
+    fill          = PAL[["primary_light"]],
+    color         = PAL[["primary_dark"]],
+    alpha         = 1,
+    width         = 0.58,
+    linewidth     = 0.45,
+    outlier.color = PAL[["primary"]],
+    outlier.alpha = 0.45,
+    outlier.size  = 1.25
+  ) +
+  scale_x_log10(
+    breaks = x_breaks,
+    labels = fmt_log_labels,
+    expand = expansion(mult = c(0.03, 0.04))
+  ) +
+  labs(
+    title    = "UC ICMS-E Relative to Pre-Treatment-Predicted Total ICMS by State",
+    subtitle = NULL,
+    x        = expression("UC ICMS-E / Pre-Treatment-Predicted Total ICMS (" * rho[italic(i) * "," * italic(t)]^"share" * ", log"[10] * " scale)"),
+    y        = "State (UF)",
+    caption  = NULL
+  ) +
+  theme_icmse() +
+  theme(
+    panel.ontop        = FALSE,
+    panel.grid.major.x = element_line(color = "#CBD5E1", linetype = "longdash", linewidth = 0.40),
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor   = element_blank(),
+    axis.line          = element_line(color = "#000000", linewidth = 0.55),
+    axis.ticks         = element_line(color = "#000000", linewidth = 0.45),
+    axis.ticks.length  = unit(0.14, "cm"),
+    plot.margin        = margin(10, 12, 8, 10)
+  )
+
+save_fig(fig5, "fig5_rho_by_state", width = 8.5, height = 4.6)
+
+# Export standalone LaTeX source note for \input{} inside the paper's figure environment
+n_obs_pos  <- scales::comma(nrow(rho_df))
+n_muni_pos <- scales::comma(n_distinct(rho_df$code_muni))
+
+fig5_caption_tex <- c(
+  "\\par\\vspace{0.35em}",
+  "\\begin{minipage}{\\linewidth}",
+  "\\footnotesize",
+  paste0(
+    "\\textit{Notes:} Horizontal boxplots show the unwinsorized distribution of positive UC ICMS-E ",
+    "relative to pre-treatment-predicted total ICMS ($\\rho_{i,t}^{\\text{share}} > 0$) on a $\\log_{10}$ ",
+    "scale across ", n_obs_pos, " municipality-years (", n_muni_pos, " municipalities) in the Specification 3 ",
+    "estimation sample, ordered by state median. Boxes span the interquartile range with vertical bars at the ",
+    "median, whiskers extend to $1.5 \\times \\text{IQR}$ on the $\\log_{10}$ scale, and points denote ",
+    "observations beyond the whiskers. $\\rho_{i,t}^{\\text{share}}$ equals municipality $i$'s year-$t$ UC ",
+    "ICMS-E transfer divided by its pre-treatment-predicted total ICMS transfer---that is, the state's year-$t$ ",
+    "municipal ICMS pool multiplied by municipality $i$'s predetermined pre-enactment ICMS share ($t = -2$, ",
+    "with strict pre-treatment fallback $t \\in \\{-1, -3\\}$). UF denotes Brazil's two-letter federative unit ",
+    "(\\textit{Unidade da Federa\\c{c}\\~{a}o}) abbreviation: MG (Minas Gerais), MS (Mato Grosso do Sul), ",
+    "PE (Pernambuco), PR (Paran\\'{a}), RJ (Rio de Janeiro), and RS (Rio Grande do Sul). ",
+    "Data from state ICMS-E agencies (IAT-PR, FJP-MG, SEFAZ-RS, TCE-PE, CEPERJ-RJ, IMASUL/SEMADESC-MS), ",
+    "FINBRA/SICONFI via Base dos Dados, and IBGE IPCA (SIDRA Table 1737)."
+  ),
+  "\\end{minipage}"
+)
+writeLines(fig5_caption_tex, file.path(FIG_DIR, "fig5_rho_by_state_caption.tex"))
+
+fig5
+```
+
+---
+
+## 8. Figure 6 — Event-Time Conversion Dynamics by Baseline UC & Production Quadrant
+
+**Overview:**
+
+1. Load `spec2_did_state_by_state_grouped.csv` (exported in `3. Final Data Harmonization`) for the 6 ICMS-E states (`focal_has_raw_data == 1L`) and their matched 8 never-treated control states, assigning each control observation the focal adopting state's relative event time (`rel_time = year - focal_enact_year`) and baseline 2 $\times$ 2 quadrant (`group4_state_icms`).
+2. Compute each municipality's annual land use conversion rate relative to the focal enactment year ($\Delta L_{i,t} - \Delta L_{i,0}$, in % of municipal area) over $t \in [-8, +10]$ and plot unweighted means with 95% confidence bands across a 2 $\times$ 2 facet grid of baseline UC $\times$ production quadrants (`ICMS-E` in green, `No ICMS-E` in orange).
+3. Match Figure 3's axis/grid layout (solid black horizontal line at $\Delta = 0$, solid dark-grey vertical line at $t = 0$, long-dashed vertical grid lines at even event years, zero horizontal grid lines), stack the legend into two centered columns (Treatment vs. Control), omit the in-image caption, and export `.png`, vector `.pdf`, and `output/figures/fig6_heterogeneity_uc_prod_caption.tex`.
+
+```{r}
+#| label: sum-fig6-heterogeneity
+#| fig-width: 9.0
+#| fig-height: 6.2
+
+analysis_dir <- if (exists("ANALYSIS_DIR")) {
+  ANALYSIS_DIR
+} else if (exists("DATA_DIR")) {
+  DATA_DIR
+} else {
+  "data/analysis"
+}
+
+s2_grp_path <- file.path(analysis_dir, "spec2_did_state_by_state_grouped.csv")
+stopifnot(file.exists(s2_grp_path))
+
+het_panel <- read_csv(
+  s2_grp_path,
+  col_select = c(
+    focal_state, focal_enact_year, focal_has_raw_data,
+    code_muni, is_focal_treated, year, delta_l_share, group4_state_icms
+  ),
+  show_col_types = FALSE
+) |>
+  mutate(
+    code_muni = str_pad(as.character(code_muni), 7, pad = "0"),
+    rel_time  = as.integer(year - focal_enact_year)
+  ) |>
+  filter(
+    focal_has_raw_data == 1L,
+    !is.na(group4_state_icms),
+    is.finite(delta_l_share)
+  )
+
+# Anchor each (focal_state, code_muni) pairing to its own conversion rate at t = 0
+het_base <- het_panel |>
+  filter(rel_time == 0L) |>
+  select(focal_state, code_muni, delta_t0 = delta_l_share)
+
+stopifnot(nrow(het_base) == nrow(distinct(het_base, focal_state, code_muni)))
+
+het_raw <- het_panel |>
+  filter(rel_time >= -8L, rel_time <= 10L) |>
+  inner_join(het_base, by = c("focal_state", "code_muni")) |>
+  mutate(
+    delta_rel_pct = 100 * (delta_l_share - delta_t0),
+    het_group = factor(
+      group4_state_icms,
+      levels = c(
+        "Low UC / Low Prod",
+        "Low UC / High Prod",
+        "High UC / Low Prod",
+        "High UC / High Prod"
+      ),
+      labels = c(
+        "Low UC / Low Production",
+        "Low UC / High Production",
+        "High UC / Low Production",
+        "High UC / High Production"
+      )
+    ),
+    arm = factor(
+      if_else(is_focal_treated == 1L, "ICMS-E", "No ICMS-E"),
+      levels = c("ICMS-E", "No ICMS-E")
+    )
+  )
+
+het_df <- het_raw |>
+  group_by(het_group, arm, rel_time) |>
+  summarise(
+    n_obs     = n(),
+    mean_diff = mean(delta_rel_pct),
+    se_diff   = if_else(n_obs > 1L, sd(delta_rel_pct) / sqrt(n_obs), 0),
+    ci_lo     = mean_diff - 1.96 * se_diff,
+    ci_hi     = mean_diff + 1.96 * se_diff,
+    .groups   = "drop"
+  ) |>
+  mutate(
+    line_key = if_else(arm == "ICMS-E", "ICMS-E", "No ICMS-E"),
+    ci_key   = if_else(arm == "ICMS-E", "ICMS-E 95% CI", "No ICMS-E 95% CI")
+  )
+
+leg_order    <- c("ICMS-E", "ICMS-E 95% CI", "No ICMS-E", "No ICMS-E 95% CI")
+vgrid_breaks <- setdiff(seq(-8, 10, by = 2), 0)
+
+# Clean shared y-axis breaks guaranteed to include 0% and enclose all four quadrants' CIs
+y_lo_raw  <- min(het_df$ci_lo, 0, na.rm = TRUE)
+y_hi_raw  <- max(het_df$ci_hi, 0, na.rm = TRUE)
+y_span    <- max(y_hi_raw - y_lo_raw, 0.1)
+y_step    <- case_when(
+  y_span <= 0.45 ~ 0.1,
+  y_span <= 1.00 ~ 0.2,
+  y_span <= 2.50 ~ 0.5,
+  TRUE           ~ 1.0
+)
+y_min_brk <- floor(y_lo_raw / y_step) * y_step
+y_max_brk <- ceiling(y_hi_raw / y_step) * y_step
+y_breaks  <- round(seq(y_min_brk, y_max_brk, by = y_step), 6)
+
+fig6 <- ggplot(het_df, aes(x = rel_time)) +
+  geom_vline(
+    xintercept = vgrid_breaks,
+    color = "#CBD5E1", linetype = "longdash", linewidth = 0.35
+  ) +
+  geom_vline(xintercept = 0, color = "#595959", linewidth = 0.45) +
+  geom_hline(yintercept = 0, color = "#000000", linewidth = 0.55) +
+  geom_ribbon(
+    aes(ymin = ci_lo, ymax = ci_hi, fill = ci_key, group = arm),
+    alpha = 0.26, color = NA
+  ) +
+  geom_line(
+    aes(y = mean_diff, color = line_key, group = arm),
+    linewidth = 0.95
+  ) +
+  geom_point(
+    aes(y = mean_diff, color = line_key, group = arm),
+    size = 1.5
+  ) +
+  facet_wrap(~ het_group, nrow = 2, ncol = 2) +
+  scale_color_manual(
+    name     = NULL,
+    limits   = leg_order,
+    breaks   = leg_order,
+    drop     = FALSE,
+    na.value = "transparent",
+    values   = c(
+      "ICMS-E"          = PAL[["primary"]],
+      "ICMS-E 95% CI"   = "transparent",
+      "No ICMS-E"       = PAL[["secondary"]],
+      "No ICMS-E 95% CI" = "transparent"
+    )
+  ) +
+  scale_fill_manual(
+    name     = NULL,
+    limits   = leg_order,
+    breaks   = leg_order,
+    drop     = FALSE,
+    na.value = "transparent",
+    values   = c(
+      "ICMS-E"          = "transparent",
+      "ICMS-E 95% CI"   = PAL[["primary_light"]],
+      "No ICMS-E"       = "transparent",
+      "No ICMS-E 95% CI" = PAL[["secondary_light"]]
+    )
+  ) +
+  scale_x_continuous(
+    breaks = seq(-8, 10, by = 2),
+    expand = expansion(mult = c(0.02, 0.02))
+  ) +
+  scale_y_continuous(
+    breaks = y_breaks,
+    expand = expansion(mult = c(0.03, 0.03)),
+    labels = function(x) if_else(abs(x) < 1e-9, "0.0%", sprintf("%+.1f%%", x))
+  ) +
+  coord_cartesian(ylim = c(y_min_brk, y_max_brk)) +
+  guides(
+    color = guide_legend(nrow = 2, byrow = FALSE, order = 1),
+    fill  = guide_legend(nrow = 2, byrow = FALSE, order = 1)
+  ) +
+  labs(
+    title    = "Mean Land Use Development Rate Relative to ICMS-E Enactment by Baseline Group",
+    subtitle = expression(
+      "Change in annual conversion rate (natural vegetation to agricultural/non-vegetated) relative to enactment (" * italic(t) * " = 0)"
+    ),
+    x        = "Years Relative to State Enactment",
+    y        = "Change in Annual Conversion Rate (% of Municipal Area)",
+    caption  = NULL
+  ) +
+  theme_icmse() +
+  theme(
+    panel.grid.major.y   = element_blank(),
+    panel.grid.major.x   = element_blank(),
+    panel.grid.minor     = element_blank(),
+    axis.line.y          = element_line(color = "#000000", linewidth = 0.55),
+    axis.line.x          = element_blank(),
+    axis.ticks.y         = element_line(color = "#000000", linewidth = 0.45),
+    axis.ticks.x         = element_blank(),
+    axis.ticks.length    = unit(0.14, "cm"),
+    strip.background     = element_blank(),
+    strip.text           = element_text(face = "bold", color = "#000000", size = 10),
+    panel.spacing.x      = unit(1.1, "lines"),
+    panel.spacing.y      = unit(1.0, "lines"),
+    legend.position      = "bottom",
+    legend.box           = "horizontal",
+    legend.justification = "center",
+    legend.margin        = margin(0, 0, 0, 0),
+    legend.key.spacing.x = unit(22, "pt"),
+    legend.key.spacing.y = unit(4, "pt"),
+    legend.key.height    = unit(0.45, "cm"),
+    legend.key.width     = unit(0.65, "cm"),
+    legend.key           = element_rect(fill = "transparent", color = NA)
+  )
+
+save_fig(fig6, "fig6_heterogeneity_uc_prod", width = 9.0, height = 6.2)
+
+# Export standalone LaTeX source note for \input{} inside the paper's figure environment
+n_tr_munis <- scales::comma(n_distinct(het_raw$code_muni[het_raw$is_focal_treated == 1L]))
+n_ct_munis <- scales::comma(n_distinct(het_raw$code_muni[het_raw$is_focal_treated == 0L]))
+
+fig6_caption_tex <- c(
+  "\\par\\vspace{0.35em}",
+  "\\begin{minipage}{\\linewidth}",
+  "\\footnotesize",
+  paste0(
+    "\\textit{Notes:} Lines plot unweighted municipal means of the within-municipality change in annual gross ",
+    "land use conversion rate relative to legal ICMS-E enactment ($\\Delta L_{i,t} - \\Delta L_{i,0}$, as a ",
+    "percentage of total municipal area) over event time $t \\in [-8, +10]$, stratified into four baseline ",
+    "Conservation Unit (UC) $\\times$ production quadrants across municipalities with pre-enactment UCs in the ",
+    "six ICMS-E states (", n_tr_munis, " municipalities) and eight never-treated non-Amazon control states (",
+    n_ct_munis, " unique municipalities). Each adopting state is paired separately with the eight control states ",
+    "at its own legal enactment year (Paran\\'{a}: 1992; Minas Gerais: 1997; Rio Grande do Sul: 1998; Pernambuco: ",
+    "2001; Mato Grosso do Sul: 2002; Rio de Janeiro: 2009; \\citealp{[https://doi.org/10.1002/eet.1760](https://doi.org/10.1002/eet.1760)}); within ",
+    "each pairing, both adopting and control municipalities are partitioned at the focal state's pre-enactment ",
+    "($t = -2$) median UC area share and median real ICMS transfer, indexed to that focal state's event time ",
+    "$t = \\text{year} - \\text{enact\\_year}_s$ (Paran\\'{a} enters at $t = -6$), and stacked across the six ",
+    "pairings. Shaded bands denote pointwise 95\\% confidence intervals (zero at $t = 0$ by construction), ",
+    "solid black horizontal lines mark $\\Delta = 0$, and solid grey vertical lines mark $t = 0$. These are ",
+    "exploratory event-time means; formal staggered DiD estimation uses \\citet{callaway_difference--differences_2021}. ",
+    "Land cover transitions come from MapBiomas Brazil Collection 11 (30m Landsat) overlaid with IBGE (2025) ",
+    "municipal boundaries via \\texttt{geobr} \\citep{pereira_geobr_2024}; fiscal baselines come from ",
+    "FINBRA/SICONFI via Base dos Dados."
+  ),
+  "\\end{minipage}"
+)
+writeLines(fig6_caption_tex, file.path(FIG_DIR, "fig6_heterogeneity_uc_prod_caption.tex"))
+
+fig6
+```
+
+---

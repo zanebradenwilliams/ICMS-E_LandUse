@@ -1,0 +1,2271 @@
+---
+title: "3. Final Data Harmonization"
+author: "Zane Williams"
+format: html
+execute:
+  eval: false
+---
+
+# 3. Final Data Harmonization
+
+All cross-source harmonization, institutional scaling, shift-share instrument construction, and specification-specific estimation panel assembly take place in this Quarto document. This notebook consumes the single-source cleaned datasets produced in `1. State Data Cleaning` and `2. National & Geospatial Data Cleaning` (`data/clean/`) and outputs analysis-ready CSV panels (`data/analysis/`) formatted directly for:
+
+1. **Specification 1 (Extensive Margin Staggered DiD):** Callaway & Sant'Anna (2021) panel for municipalities with no pre-treatment Conservation Units (UCs) versus never-treated controls without UCs, plus the Ceará placebo panel.
+2. **Specification 2 (Enactment Effect Staggered DiD & Heterogeneity):** Callaway & Sant'Anna (2021) panels for municipalities with pre-treatment UCs across the 6 core treated states (`PR, MG, RS, PE, MS, RJ`) versus 8 non-Amazon never-treated controls, plus the Ceará placebo panel and a state-by-state 2x2 median-split heterogeneity panel (initial UC x baseline production).
+3. **Specification 3 (Strategic Effects 2SLS):** Statutory category-weighted shift-share instrumental variables panels ($Z_{i,t}^{\text{weighted}}$ instrumenting share-normalized $\rho_{i,t}^{\text{share}}$) for the 6 core states with raw ICMS-E transfer or index data—including `unchanged_1991_2025` and `unchanged_1980_2025` border-stability companions, non-APA robustness instruments, clustering keys (`code_muni`, `state_year`), and 2x2 median-split heterogeneity groups. (The standalone municipal-UC-only 2SLS subsample was retired due to low municipal-UC shares and replaced by `code_muni + state_year` FE robustness.)
+
+Pipeline logic, institutional scaling formulas, and verification audits were assembled with AI assistance from Gemini 4 Neon.
+
+**Reproducibility note:** This notebook runs in R (`tidyverse`, `fixest`, `terra`) plus one cached Python BigQuery Sandbox chunk (`amc-download-clean`, $0 free tier if `data/raw/geospatial/ibge_amc_1980_1991_2010.csv` is not already cached). Ensure all upstream outputs in `data/clean/` from Notebooks 1 and 2 have been generated first. All analysis panels are written deterministically to `data/analysis/`.
+
+## Libraries & Environment Setup
+
+**Overview:**
+
+1. 1. Load `tidyverse`, `fixest`, and `terra` for tabular harmonization, vector overlays, and first-stage IV diagnostics, and bind `reticulate` to `.venv`.
+2. Define global directory paths (`data/clean/` and `data/analysis/`), the common estimation window (`1986–2024`), and non-municipal exclusions (Distrito Federal and Fernando de Noronha).
+3. Verify that all 15 required upstream CSV files from Notebooks 1 and 2 exist before executing downstream harmonization chunks.
+
+```{r}
+#| label: setup-libraries
+
+# Core tabular manipulation and I/O
+library(tidyverse)
+library(fixest)
+library(terra)
+
+# Global configuration
+CLEAN_DIR <- "data/clean"
+OUT_DIR <- "data/analysis"
+dir.create(OUT_DIR, recursive = TRUE, showWarnings = FALSE)
+
+PANEL_YEARS <- 1986L:2024L      # MapBiomas gross conversion window (1985->1986 through 2023->2024)
+EXCLUDED_CODES <- c(
+  "5300108",                    # Brasília / Distrito Federal (excluded control unit)
+  "2605459"                     # Fernando de Noronha (PE state district; non-municipal ICMS regime)
+)
+# 15 Study States matching Notebook 2 MapBiomas extraction
+# (6 core treated + CE placebo + 8 non-Amazon controls; excludes AM, RR, DF, and non-core treated states)
+STUDY_UF_CODES <- c(
+  "21", "23", "24", "25", "26", "27", "28", "29",
+  "31", "32", "33", "41", "42", "43", "50"
+)
+
+# Verify all required upstream cleaned files from Notebooks 1 and 2 exist
+required_inputs <- c(
+  "pe_icms_e_annual_2013_2025.csv",
+  "pr_icms_e_annual_1997_2026.csv",
+  "mg_icms_e_annual_2002_2024.csv",
+  "rj_icms_e_indices_2011_2026.csv",
+  "rs_icms_e_annual_2011_2026.csv",
+  "ms_icms_e_indices_2008_2026.csv",
+  "icms_e_state_metadata.csv",
+  "br_municipalities_master.csv",
+  "br_muni_contiguity_queen.csv",
+  "br_ipca_annual_1985_2025.csv",
+  "br_icms_muni_annual.csv",
+  "br_gdp_muni_annual.csv",
+  "br_uc_ti_muni_annual.csv",
+  "br_mapbiomas_transitions_muni_annual.csv",
+  "br_mapbiomas_undeveloped_land_muni_annual.csv"
+)
+
+missing_inputs <- required_inputs[!file.exists(file.path(CLEAN_DIR, required_inputs))]
+if (length(missing_inputs) > 0L) {
+  stop(
+    "Missing required upstream files in ", CLEAN_DIR, ":\n  - ",
+    paste(missing_inputs, collapse = "\n  - ")
+  )
+}
+
+cat("All", length(required_inputs), "upstream files verified in", CLEAN_DIR, "\n")
+
+# Bind reticulate to the project-local Python virtual environment (Windows path)
+reticulate::use_python(
+  file.path(getwd(), ".venv", "Scripts", "python.exe"),
+  required = TRUE
+)
+```
+
+---
+
+## Institutional Classification & Harmonized State ICMS-E Transfers
+
+**Data Sources:**
+
+- **Droste, N., Lima, G. R., May, P. H., & Ring, I. (2017) & Brazilian State ICMS-E Legislation (1991–2024):**
+  - **License:** Brazilian state statutes are excluded from copyright protection under Article 8, IV of Brazil's Copyright Law (*Lei nº 9.610/1998*); institutional classification metadata compiled from academic literature with citation.
+  - **APA Citation:** Droste, N., Lima, G. R., May, P. H., & Ring, I. (2017). Municipal responses to ecological fiscal transfers in Brazil: A microeconometric panel data approach. *Environmental Policy and Governance*, *27*(4), 378–393. https://doi.org/10.1002/eet.1760
+- **State ICMS-E Transfer & Index Panels (`1. State Data Cleaning` — TCE-PE, IAT-PR, FJP-MG, CEPERJ-RJ, SEFAZ-RS, IMASUL/SEMADESC-MS):**
+  - **License:** Public Brazilian state government transparency/open data under the Access to Information Law (*Lei nº 12.527/2011*), Brazil's Copyright Law (*Lei nº 9.610/1998*, Art. 8, IV for official gazette resolutions), and applicable state open-data decrees (MG *Decreto nº 48.383/2022*; RS *Decreto nº 55.647/2020*); free public and academic reuse with source attribution.
+  - **APA Citation:** Tribunal de Contas do Estado de Pernambuco (2013–2025); Instituto Água e Terra (1997–2026); Fundação João Pinheiro (2002–2024); Fundação CEPERJ, SEAS, & INEA (2011–2026); Secretaria da Fazenda do Estado do Rio Grande do Sul (2011–2026); & Instituto de Meio Ambiente de Mato Grosso do Sul & SEMADESC (2007–2025). *State-level ICMS Ecológico transfers and environmental participation indices* [Cleaned data sets; see `1. State Data Cleaning` for individual portal URLs].
+- **Instituto Brasileiro de Geografia e Estatística (IBGE) — Annual IPCA Deflator (SIDRA Table 1737) & STN / Base dos Dados Municipal ICMS Transfers (1989–2025):**
+  - **License:** Source IBGE and STN data are public Brazilian federal open data (*Lei nº 12.527/2011*; *Decreto nº 8.777/2016*); Base dos Dados harmonized BigQuery tables are published under **CC BY 4.0**.
+  - **APA Citation:** Instituto Brasileiro de Geografia e Estatística. (1980–2025). *Índice Nacional de Preços ao Consumidor Amplo (IPCA) — Tabela SIDRA 1737* [Data set]. https://sidra.ibge.gov.br/tabela/1737; Secretaria do Tesouro Nacional & Base dos Dados. (1989–2025). *SICONFI / FINBRA: Receitas orçamentárias municipais* [Data set]. https://basedosdados.org/dataset/5a3dec52-8740-460e-b31d-0e0347979da0
+
+#### Enrich State Institutional Classification Table
+
+**Overview:**
+
+1. Load `data/clean/icms_e_state_metadata.csv` produced in Notebook 2.
+2. Attach explicit binary indicators partitioning all 27 Brazilian states across the study's econometric samples: `has_raw_icms_e_data` (6 states with transfer/index panels), `weighs_muni_ucs` (causally relevant treated states whose ICMS-E formula rewards municipal Conservation Units), `is_placebo_ce` (Ceará, solid waste only), and `is_never_treated_control` (8 never-treated non-Amazon control states, excluding AM, RR, and DF).
+3. Export `data/analysis/state_institutional_classification.csv` and print a state-by-state classification audit.
+
+```{r}
+#| label: harm-state-metadata
+
+# 1. Load base enactment metadata from Notebook 2
+state_meta <- read_csv(
+  file.path(CLEAN_DIR, "icms_e_state_metadata.csv"),
+  col_types = cols(
+    uf_code = col_character(),
+    uf = col_character(),
+    state_name = col_character(),
+    enact_year = col_integer(),
+    baseline_year = col_integer(),
+    treated = col_integer(),
+    omitted = col_integer()
+  )
+)
+
+# 2. Define institutional sample flags for the 15-state study sample
+# - RAW_DATA_STATES: 6 core treated states with raw transfer/index panels + MapBiomas
+# - NON_MUNI_UC_TREATED: Enacted states where municipal UCs do NOT enter ICMS-E returns (CE = placebo)
+# - AMAZON_DROPPED_CONTROLS: Never-treated Amazon states excluded from MapBiomas extraction (AM, RR)
+RAW_DATA_STATES <- c("PR", "MG", "RS", "PE", "MS", "RJ")
+NON_MUNI_UC_TREATED <- c("CE", "SP", "PI")
+AMAZON_DROPPED_CONTROLS <- c("AM", "RR")
+
+state_class <- state_meta |>
+  mutate(
+    in_study_sample = as.integer(uf_code %in% STUDY_UF_CODES),
+    has_raw_icms_e_data = as.integer(uf %in% RAW_DATA_STATES),
+    weighs_muni_ucs = as.integer(treated == 1L & !(uf %in% NON_MUNI_UC_TREATED)),
+    is_placebo_ce = as.integer(uf == "CE"),
+    is_never_treated_control = as.integer(
+      treated == 0L & in_study_sample == 1L & !(uf %in% AMAZON_DROPPED_CONTROLS)
+    ),
+    sample_role = case_when(
+      uf == "DF" ~ "omitted_df",
+      uf %in% AMAZON_DROPPED_CONTROLS ~ "omitted_amazon_control",
+      is_never_treated_control == 1L ~ "never_treated_control",
+      has_raw_icms_e_data == 1L ~ "treated_raw_data_6",
+      is_placebo_ce == 1L ~ "placebo_ce_no_uc",
+      weighs_muni_ucs == 1L ~ "omitted_treated_no_mb",
+      TRUE ~ "omitted_treated_non_muni_uc"
+    )
+  ) |>
+  arrange(uf_code)
+
+# Integrity assertions
+stopifnot(
+  nrow(state_class) == 27L,
+  sum(state_class$in_study_sample) == 15L,
+  sum(state_class$has_raw_icms_e_data) == 6L,
+  sum(state_class$is_placebo_ce) == 1L,
+  sum(state_class$is_never_treated_control) == 8L,
+  all(state_class$in_study_sample[state_class$has_raw_icms_e_data == 1L] == 1L),
+  all(state_class$weighs_muni_ucs[state_class$has_raw_icms_e_data == 1L] == 1L)
+)
+
+# 3. Export and print classification audit
+out_meta <- file.path(OUT_DIR, "state_institutional_classification.csv")
+write_csv(state_class, out_meta)
+
+cat("Saved:", out_meta, "\n\n=== STATE INSTITUTIONAL CLASSIFICATION AUDIT ===\n")
+print(state_class |> select(uf_code, uf, enact_year, baseline_year, sample_role), n = 27)
+```
+
+#### Harmonize 6-State ICMS-E Transfers into Constant 2025 BRL
+
+**Overview:**
+
+1. Load the annual IPCA deflator (`br_ipca_annual_1985_2025.csv`) and annual state-level municipal ICMS pools (`state_icms_real_2025_brl` from `br_icms_muni_annual.csv`).
+2. Standardize the four direct-BRL states (`PE`, `PR`, `MG`, `RS`) to constant 2025 BRL—keeping only full 12-month fiscal years (`months_covered == 12`, `year <= 2024`) and isolating the Conservation Units / Biodiversity component (`icms_e_uc_real_2025_brl`) alongside total ICMS-E (`icms_e_total_real_2025_brl`).
+3. Convert the two index-only states (`RJ`, `MS`) to implied constant 2025 BRL by normalizing official annual indices to sum to 1.0 and multiplying by their statutory share of the municipal ICMS pool (`RJ`: 2.5% total, with 36% all-UC + 9% municipal-UC = 45% UC weight, gated on `ifca > 0`; `MS`: 5.0% UC/TI through FY 2012, `NA` for FY 2013–2014 missing ANEXO II, 3.5% UC/TI from FY 2015 onward).
+4. Bind all six states into `data/analysis/icms_e_harmonized_6states_1997_2024.csv` and print a state-by-state coverage and transfer audit.
+
+```{r}
+#| label: harm-icms-e-transfers
+
+# 1. Load IPCA deflator and state-year municipal ICMS totals (constant 2025 BRL)
+ipca <- read_csv(
+  file.path(CLEAN_DIR, "br_ipca_annual_1985_2025.csv"),
+  col_types = cols(year = col_integer(), .default = col_double())
+) |>
+  select(year, deflator_to_2025)
+
+state_icms_pool <- read_csv(
+  file.path(CLEAN_DIR, "br_icms_muni_annual.csv"),
+  col_types = cols(
+    year = col_integer(),
+    code_muni = col_character(),
+    source = col_character(),
+    uf_code = col_character(),
+    .default = col_double()
+  )
+) |>
+  filter(!is.na(code_muni), !(code_muni %in% EXCLUDED_CODES)) |>
+  distinct(year, uf_code, state_icms_real_2025_brl)
+
+# 2A. Pernambuco (PE, UF 26): Direct BRL (2013–2024; UC component excludes solid waste)
+pe_clean <- read_csv(
+  file.path(CLEAN_DIR, "pe_icms_e_annual_2013_2025.csv"),
+  col_types = cols(
+    year = col_integer(),
+    code_muni = col_character(),
+    municipality_ibge = col_character(),
+    .default = col_double()
+  )
+) |>
+  filter(!is.na(code_muni)) |>
+  mutate(code_muni = str_pad(code_muni, 7, pad = "0")) |>
+  filter(year %in% PANEL_YEARS, months_covered == 12, !(code_muni %in% EXCLUDED_CODES)) |>
+  left_join(ipca, by = "year") |>
+  transmute(
+    year,
+    code_muni,
+    uf = "PE",
+    icms_e_uc_real_2025_brl = conservation_units_brl * deflator_to_2025,
+    icms_e_muni_uc_real_2025_brl = NA_real_,
+    icms_e_total_real_2025_brl = total_icms_e_brl * deflator_to_2025,
+    icms_e_data_type = "direct_brl"
+  )
+
+# 2B. Paraná (PR, UF 41): Direct BRL (1997–2024; Biodiversity / UC transfer)
+pr_clean <- read_csv(
+  file.path(CLEAN_DIR, "pr_icms_e_annual_1997_2026.csv"),
+  col_types = cols(
+    year = col_integer(),
+    code_muni = col_character(),
+    municipality_ibge = col_character(),
+    source_format = col_character(),
+    .default = col_double()
+  )
+) |>
+  filter(!is.na(code_muni)) |>
+  mutate(code_muni = str_pad(code_muni, 7, pad = "0")) |>
+  filter(year %in% PANEL_YEARS, months_covered == 12) |>
+  left_join(ipca, by = "year") |>
+  transmute(
+    year,
+    code_muni,
+    uf = "PR",
+    icms_e_uc_real_2025_brl = biodiversity_brl * deflator_to_2025,
+    icms_e_muni_uc_real_2025_brl = NA_real_,
+    icms_e_total_real_2025_brl = biodiversity_brl * deflator_to_2025,
+    icms_e_data_type = "direct_brl"
+  )
+
+# 2C. Minas Gerais (MG, UF 31): Direct BRL (UC criterion A valid 2006–2024; total valid 2002–2024)
+mg_clean <- read_csv(
+  file.path(CLEAN_DIR, "mg_icms_e_annual_2002_2024.csv"),
+  col_types = cols(
+    year = col_integer(),
+    code_muni = col_character(),
+    municipality_ibge = col_character(),
+    .default = col_double()
+  )
+) |>
+  filter(!is.na(code_muni)) |>
+  mutate(code_muni = str_pad(code_muni, 7, pad = "0")) |>
+  filter(year %in% PANEL_YEARS, months_covered == 12) |>
+  left_join(ipca, by = "year") |>
+  transmute(
+    year,
+    code_muni,
+    uf = "MG",
+    # Preserve NA for 2002–2005 where FJP did not disaggregate A/B/C subcriteria
+    icms_e_uc_real_2025_brl = if_else(year >= 2006L, conservation_units_brl * deflator_to_2025, NA_real_),
+    icms_e_muni_uc_real_2025_brl = NA_real_,
+    icms_e_total_real_2025_brl = total_icms_e_brl * deflator_to_2025,
+    icms_e_data_type = "direct_brl"
+  )
+
+# 2D. Rio Grande do Sul (RS, UF 43): Direct BRL (2014–2024; APA transfer + full ICMS-E increment)
+rs_clean <- read_csv(
+  file.path(CLEAN_DIR, "rs_icms_e_annual_2011_2026.csv"),
+  col_types = cols(
+    year = col_integer(),
+    code_muni = col_character(),
+    municipality_ibge = col_character(),
+    .default = col_double()
+  )
+) |>
+  filter(!is.na(code_muni)) |>
+  mutate(code_muni = str_pad(code_muni, 7, pad = "0")) |>
+  filter(year %in% PANEL_YEARS, months_covered == 12, !is.na(apa_brl)) |>
+  left_join(ipca, by = "year") |>
+  transmute(
+    year,
+    code_muni,
+    uf = "RS",
+    icms_e_uc_real_2025_brl = apa_brl * deflator_to_2025,
+    icms_e_muni_uc_real_2025_brl = NA_real_,
+    icms_e_total_real_2025_brl = icms_e_increment_brl * deflator_to_2025,
+    icms_e_data_type = "direct_brl"
+  )
+
+# 3A. Rio de Janeiro (RJ, UF 33): Implied BRL from CEPERJ IFCA & UC sub-indices (2011–2024)
+# Statutory weights (State Law 5.100/2007): 2.5% total ICMS-E pool; within ICMS-E,
+# Protected Areas receive 45% (36% all UCs via IRAP + 9% municipal UC bonus via IRAPM).
+# Municipalities failing the SMMA governance gate receive IFCA = 0.
+rj_raw <- read_csv(
+  file.path(CLEAN_DIR, "rj_icms_e_indices_2011_2026.csv"),
+  col_types = cols(
+    fiscal_year = col_integer(),
+    code_muni = col_character(),
+    municipality_ibge = col_character(),
+    source_file = col_character(),
+    source_sheet = col_character(),
+    .default = col_double()
+  )
+) |>
+  filter(!is.na(code_muni)) |>
+  mutate(code_muni = str_pad(code_muni, 7, pad = "0")) |>
+  filter(fiscal_year %in% PANEL_YEARS)
+
+if (!("irapm_muni_uc" %in% names(rj_raw))) rj_raw$irapm_muni_uc <- NA_real_
+
+rj_clean <- rj_raw |>
+  rename(year = fiscal_year) |>
+  mutate(
+    uf_code = "33",
+    eligible = !is.na(ifca) & ifca > 0,
+    irap_elig = if_else(eligible, replace_na(irap_all_uc, 0.0), 0.0),
+    irapm_elig = if_else(eligible, replace_na(irapm_muni_uc, 0.0), 0.0),
+    ifca_elig = if_else(eligible, ifca, 0.0)
+  ) |>
+  group_by(year) |>
+  mutate(
+    # Scale-invariant share normalization (handles 0–1 vs 0–100 workbook conventions)
+    s_irap = if (sum(irap_elig, na.rm = TRUE) > 0) irap_elig / sum(irap_elig, na.rm = TRUE) else NA_real_,
+    s_irapm = if (sum(irapm_elig, na.rm = TRUE) > 0) irapm_elig / sum(irapm_elig, na.rm = TRUE) else 0.0,
+    s_ifca = if (sum(ifca_elig, na.rm = TRUE) > 0) ifca_elig / sum(ifca_elig, na.rm = TRUE) else NA_real_
+  ) |>
+  ungroup() |>
+  left_join(state_icms_pool, by = c("year", "uf_code")) |>
+  transmute(
+    year,
+    code_muni,
+    uf = "RJ",
+    icms_e_uc_real_2025_brl = 0.025 * (0.36 * s_irap + 0.09 * s_irapm) * state_icms_real_2025_brl,
+    icms_e_muni_uc_real_2025_brl = 0.025 * (0.09 * s_irapm) * state_icms_real_2025_brl,
+    icms_e_total_real_2025_brl = 0.025 * s_ifca * state_icms_real_2025_brl,
+    icms_e_data_type = "implied_from_index"
+  )
+
+# 3B. Mato Grosso do Sul (MS, UF 50): Implied BRL from IMASUL/SEMADESC resolutions (2008–2024)
+# Statutory weights: 5.0% total ICMS-E pool; UC/TI accounts for 100% of ICMS-E (5.0%) in FY 2008–2012,
+# NA in FY 2013–2014 (ANEXO II unpublished), and 70% of ICMS-E (3.5%) in FY 2015–2024.
+ms_clean <- read_csv(
+  file.path(CLEAN_DIR, "ms_icms_e_indices_2008_2026.csv"),
+  col_types = cols(
+    fiscal_year = col_integer(),
+    code_muni = col_character(),
+    municipality_ibge = col_character(),
+    source_file = col_character(),
+    .default = col_double()
+  )
+) |>
+  filter(!is.na(code_muni)) |>
+  mutate(code_muni = str_pad(code_muni, 7, pad = "0")) |>
+  filter(fiscal_year %in% PANEL_YEARS) |>
+  rename(year = fiscal_year) |>
+  mutate(
+    uf_code = "50",
+    uc_pool_share = case_when(
+      year <= 2012L ~ 0.050,
+      year >= 2015L ~ 0.035,
+      TRUE ~ NA_real_
+    )
+  ) |>
+  group_by(year) |>
+  mutate(
+    uc_sum = sum(indice_uc_ti, na.rm = TRUE),
+    gen_sum = sum(indice_geral, na.rm = TRUE),
+    s_uc = if_else(!is.na(uc_pool_share) & uc_sum > 0, indice_uc_ti / uc_sum, NA_real_),
+    s_gen = if_else(gen_sum > 0, indice_geral / gen_sum, NA_real_)
+  ) |>
+  ungroup() |>
+  left_join(state_icms_pool, by = c("year", "uf_code")) |>
+  transmute(
+    year,
+    code_muni,
+    uf = "MS",
+    icms_e_uc_real_2025_brl = uc_pool_share * s_uc * state_icms_real_2025_brl,
+    icms_e_muni_uc_real_2025_brl = NA_real_,
+    icms_e_total_real_2025_brl = 0.050 * s_gen * state_icms_real_2025_brl,
+    icms_e_data_type = "implied_from_index"
+  )
+
+# 4. Bind all 6 states, verify uniqueness, export, and audit
+icms_e_6states <- bind_rows(pe_clean, pr_clean, mg_clean, rs_clean, rj_clean, ms_clean) |>
+  arrange(uf, year, code_muni)
+
+stopifnot(nrow(icms_e_6states) == nrow(distinct(icms_e_6states, year, code_muni)))
+
+out_icms_e <- file.path(OUT_DIR, "icms_e_harmonized_6states_1997_2024.csv")
+write_csv(icms_e_6states, out_icms_e)
+
+audit_6s <- icms_e_6states |>
+  filter(!is.na(icms_e_uc_real_2025_brl)) |>
+  group_by(uf, icms_e_data_type) |>
+  summarise(
+    yr_min = min(year),
+    yr_max = max(year),
+    n_years = n_distinct(year),
+    munis = n_distinct(code_muni),
+    recip_pct = round(100 * mean(icms_e_uc_real_2025_brl > 0), 1),
+    mean_annual_uc_M = round(sum(icms_e_uc_real_2025_brl) / (n_distinct(year) * 1e6), 2),
+    .groups = "drop"
+  )
+
+cat("Saved:", out_icms_e, "| rows =", nrow(icms_e_6states), "\n\n")
+cat("=== HARMONIZED 6-STATE UC ICMS-E AUDIT (CONSTANT 2025 BRL) ===\n")
+print(audit_6s)
+```
+
+---
+
+## Master Municipality-Year Panel (1986–2024)
+
+**Data Sources:**
+
+- **Instituto Brasileiro de Geografia e Estatística (IBGE) — Municipal Boundaries & Biomes (2025, via `geobr`) and Municipal GDP (2002–2021+, via Base dos Dados):**
+  - **License:** Source IBGE data are public Brazilian federal open data (*Lei nº 12.527/2011*; *Decreto nº 8.777/2016*); `geobr` is MIT-licensed; Base dos Dados tables are **CC BY 4.0**.
+  - **APA Citation:** Pereira, R. H. M., & Gonçalves, C. N. (2024). *geobr: Download official spatial data sets of Brazil* [R package]. IPEA / IBGE. https://ipeagit.github.io/geobr/; Instituto Brasileiro de Geografia e Estatística & Base dos Dados. (2002–2021). *Produto Interno Bruto (PIB) dos Municípios* [Data set]. https://basedosdados.org/dataset/fcf025ca-8b19-4131-8e2d-5ddb12492347
+- **Projeto MapBiomas — Annual Land Cover & Transitions (30m Landsat, Collection 10/11, 1985–2024):**
+  - **License:** Creative Commons Attribution-ShareAlike 4.0 International (**CC BY-SA 4.0**).
+  - **APA Citation:** Projeto MapBiomas. (2025). *Coleção 10/11 da Série Anual de Mapas de Cobertura e Uso da Terra do Brasil (1985–2024)* [Data set]. https://brasil.mapbiomas.org/colecoes-mapbiomas/
+- **Ministério do Meio Ambiente e Mudança do Clima (MMA CNUC, March 2025) & Fundação Nacional dos Povos Indígenas (FUNAI, 2025), accessed via `geobr`:**
+  - **License:** Public Brazilian federal open data (*Lei nº 12.527/2011*; *Decreto nº 8.777/2016*); `geobr` is MIT-licensed.
+  - **APA Citation:** Ministério do Meio Ambiente e Mudança do Clima. (2025). *Cadastro Nacional de Unidades de Conservação (CNUC)* [Data set]. https://dados.mma.gov.br/dataset/unidadesdeconservacao; Fundação Nacional dos Povos Indígenas. (2025). *Terras Indígenas do Brasil* [Data set]. https://www.gov.br/funai/pt-br/atuacao/terras-indigenas/geoprocessamento-e-mapas
+
+#### Assemble Unified Municipality-Year Panel & Baseline Attributes
+
+**Overview:**
+
+1. Build a balanced `3,862 municipalities x 39 years (1986–2024)` spine across the 15 study states (excluding AM, RR, Distrito Federal, and Fernando de Noronha).
+2. Merge municipal attributes, institutional metadata, MapBiomas transitions and lagged pixel-level undeveloped land stocks ($u^P_{i,t-1}, u^U_{i,t-1}$), annual CNUC/FUNAI protected-area stocks, real municipal ICMS transfers (1989–2025), real municipal GDP/agricultural GVA (2002+), and the harmonized 6-state ICMS-E transfers.
+3. Compute each treated municipality's fixed pre-treatment baseline ($t = -2$, i.e., `baseline_year = enact_year - 2`) for UC coverage (`uc_all_base_km2`, `uc_all_base_share`, `uc_muni_base_km2`, `uc_muni_base_share`, `uc_ti_base_km2`) and production (`icms_base_real_2025_brl` with an audited strict pre-treatment fallback window `baseline_year +/- 1 < enact_year`, plus `gdp_base_real_2025_brl` at `max(baseline_year, 2002)`), as well as never-treated UC-history flags (`has_uc_1990`, `has_uc_ever`).
+4. Export `data/analysis/master_muni_year_panel_1986_2024.csv` and print a panel balance and baseline-coverage audit.
+
+```{r}
+#| label: harm-master-panel
+
+# 1. Load municipal master roster and exclude non-municipal districts (DF, Fernando de Noronha)
+muni_master <- read_csv(
+  file.path(CLEAN_DIR, "br_municipalities_master.csv"),
+  col_types = cols(
+    code_muni = col_character(),
+    municipality_ibge = col_character(),
+    uf_code = col_character(),
+    uf = col_character(),
+    muni_area_km2 = col_double(),
+    code_biome = col_character(),
+    biome_primary = col_character()
+  )
+) |>
+  mutate(
+    code_muni = str_pad(code_muni, 7, pad = "0"),
+    muni_id = as.integer(code_muni)
+  ) |>
+  filter(
+    uf_code %in% STUDY_UF_CODES,
+    !(code_muni %in% EXCLUDED_CODES)
+  ) |>
+  arrange(code_muni)
+
+state_class <- read_csv(
+  file.path(OUT_DIR, "state_institutional_classification.csv"),
+  col_types = cols(
+    uf_code = col_character(),
+    uf = col_character(),
+    state_name = col_character(),
+    sample_role = col_character(),
+    .default = col_integer()
+  )
+)
+
+# 2. Load annual panels (select only non-overlapping columns to avoid suffix collisions)
+mb_trans <- read_csv(
+  file.path(CLEAN_DIR, "br_mapbiomas_transitions_muni_annual.csv"),
+  col_types = cols(year = col_integer(), code_muni = col_character(), .default = col_double())
+) |>
+  mutate(code_muni = str_pad(code_muni, 7, pad = "0")) |>
+  select(year, code_muni, conversion_km2, regrowth_km2, delta_l_share)
+
+mb_undev <- read_csv(
+  file.path(CLEAN_DIR, "br_mapbiomas_undeveloped_land_muni_annual.csv"),
+  col_types = cols(year = col_integer(), code_muni = col_character(), .default = col_double())
+) |>
+  mutate(code_muni = str_pad(code_muni, 7, pad = "0")) |>
+  select(
+    year, code_muni,
+    u_protected_km2, u_unprotected_km2, undeveloped_total_km2,
+    u_protected_share, u_unprotected_share,
+    u_protected_lag1_km2, u_unprotected_lag1_km2,
+    u_protected_lag1_share, u_unprotected_lag1_share
+  )
+
+uc_ti_full <- read_csv(
+  file.path(CLEAN_DIR, "br_uc_ti_muni_annual.csv"),
+  col_types = cols(year = col_integer(), code_muni = col_character(), .default = col_double())
+) |>
+  mutate(code_muni = str_pad(code_muni, 7, pad = "0")) |>
+  select(
+    year, code_muni,
+    uc_all_area_km2, uc_muni_area_km2, uc_ti_area_km2,
+    uc_all_share, uc_muni_share, uc_ti_share,
+    has_any_uc, has_muni_uc
+  )
+
+icms_muni <- read_csv(
+  file.path(CLEAN_DIR, "br_icms_muni_annual.csv"),
+  col_types = cols(
+    year = col_integer(),
+    code_muni = col_character(),
+    source = col_character(),
+    uf_code = col_character(),
+    .default = col_double()
+  )
+) |>
+  filter(!is.na(code_muni)) |>
+  mutate(code_muni = str_pad(code_muni, 7, pad = "0")) |>
+  select(year, code_muni, icms_source = source, icms_real_2025_brl, state_icms_real_2025_brl)
+
+gdp_muni <- read_csv(
+  file.path(CLEAN_DIR, "br_gdp_muni_annual.csv"),
+  col_types = cols(year = col_integer(), code_muni = col_character(), .default = col_double())
+) |>
+  filter(!is.na(code_muni)) |>
+  mutate(code_muni = str_pad(code_muni, 7, pad = "0")) |>
+  select(year, code_muni, gdp_real_2025_brl, ag_gva_real_2025_brl, gdp_real_per_km2, ag_gva_real_per_km2)
+
+icms_e_6s <- read_csv(
+  file.path(OUT_DIR, "icms_e_harmonized_6states_1997_2024.csv"),
+  col_types = cols(
+    year = col_integer(),
+    code_muni = col_character(),
+    uf = col_character(),
+    icms_e_data_type = col_character(),
+    .default = col_double()
+  )
+) |>
+  select(-uf)
+
+# 3. Helper: extract pre-treatment baseline ICMS (exact t = -2; strict fallback t = -1 then t = -3)
+get_baseline_icms <- function(muni_tbl, icms_tbl) {
+  # Expects muni_tbl with unique code_muni plus enact_year and baseline_year
+  muni_tbl |>
+    select(code_muni, enact_year, baseline_year) |>
+    filter(!is.na(baseline_year)) |>
+    left_join(
+      icms_tbl |>
+        filter(!is.na(icms_real_2025_brl), icms_real_2025_brl > 0) |>
+        select(code_muni, icms_year = year, icms_real_2025_brl),
+      by = "code_muni",
+      relationship = "one-to-many"
+    ) |>
+    filter(icms_year < enact_year, abs(icms_year - baseline_year) <= 1L) |>
+    mutate(
+      # Priority: 0 = exact (t = -2), 1 = t = -1, 2 = t = -3
+      priority = case_when(
+        icms_year == baseline_year ~ 0L,
+        icms_year == baseline_year + 1L ~ 1L,
+        TRUE ~ 2L
+      )
+    ) |>
+    arrange(code_muni, priority) |>
+    group_by(code_muni) |>
+    slice_head(n = 1L) |>
+    ungroup() |>
+    transmute(
+      code_muni,
+      icms_base_real_2025_brl = icms_real_2025_brl,
+      icms_base_year = icms_year,
+      icms_base_exact = as.integer(priority == 0L)
+    )
+}
+
+# 4. Compute fixed municipality-level baseline attributes for treated states & UC history for all
+muni_with_meta <- muni_master |>
+  left_join(
+    state_class |> select(
+      uf_code, enact_year, baseline_year, treated, in_study_sample,
+      has_raw_icms_e_data, weighs_muni_ucs, is_placebo_ce,
+      is_never_treated_control, sample_role
+    ),
+    by = "uf_code"
+  )
+
+treated_base_uc <- muni_with_meta |>
+  filter(treated == 1L) |>
+  select(code_muni, baseline_year) |>
+  left_join(uc_ti_full, by = c("code_muni", "baseline_year" = "year")) |>
+  transmute(
+    code_muni,
+    uc_all_base_km2 = uc_all_area_km2,
+    uc_all_base_share = uc_all_share,
+    uc_muni_base_km2 = uc_muni_area_km2,
+    uc_muni_base_share = uc_muni_share,
+    uc_ti_base_km2 = uc_ti_area_km2,
+    uc_ti_base_share = uc_ti_share,
+    has_uc_baseline = as.integer(uc_all_area_km2 > 0),
+    has_muni_uc_baseline = as.integer(uc_muni_area_km2 > 0)
+  )
+
+treated_base_icms <- get_baseline_icms(muni_with_meta |> filter(treated == 1L), icms_muni)
+
+treated_base_gdp <- muni_with_meta |>
+  filter(treated == 1L) |>
+  transmute(
+    code_muni,
+    gdp_lookup_year = pmax(baseline_year, 2002L),
+    gdp_base_exact = as.integer(baseline_year >= 2002L)
+  ) |>
+  left_join(gdp_muni, by = c("code_muni", "gdp_lookup_year" = "year")) |>
+  transmute(
+    code_muni,
+    gdp_base_real_2025_brl = gdp_real_2025_brl,
+    ag_gva_base_real_2025_brl = ag_gva_real_2025_brl,
+    gdp_base_year = gdp_lookup_year,
+    gdp_base_exact
+  )
+
+# Historical UC flags (used for pooled never-treated control group classification)
+uc_history_flags <- uc_ti_full |>
+  group_by(code_muni) |>
+  summarise(
+    has_uc_1990 = as.integer(any(year == 1990L & uc_all_area_km2 > 0)),
+    has_muni_uc_1990 = as.integer(any(year == 1990L & uc_muni_area_km2 > 0)),
+    has_uc_by_2012 = as.integer(any(year <= 2012L & uc_all_area_km2 > 0)),
+    has_uc_ever = as.integer(any(uc_all_area_km2 > 0)),
+    .groups = "drop"
+  )
+
+# 5. Construct balanced 1986–2024 master panel and derive analysis variables
+master_panel <- tidyr::crossing(
+  year = PANEL_YEARS,
+  code_muni = muni_master$code_muni
+) |>
+  left_join(muni_with_meta, by = "code_muni") |>
+  left_join(mb_trans, by = c("year", "code_muni")) |>
+  left_join(mb_undev, by = c("year", "code_muni")) |>
+  left_join(uc_ti_full, by = c("year", "code_muni")) |>
+  left_join(icms_muni, by = c("year", "code_muni")) |>
+  left_join(gdp_muni, by = c("year", "code_muni")) |>
+  left_join(icms_e_6s, by = c("year", "code_muni")) |>
+  left_join(treated_base_uc, by = "code_muni") |>
+  left_join(treated_base_icms, by = "code_muni") |>
+  left_join(treated_base_gdp, by = "code_muni") |>
+  left_join(uc_history_flags, by = "code_muni") |>
+  mutate(
+    # Callaway & Sant'Anna (2021) group/treatment/event-time indicators
+    g_enact = if_else(treated == 1L, enact_year, 0L),
+    D_it = as.integer(treated == 1L & year >= enact_year),
+    event_time = if_else(treated == 1L, year - enact_year, NA_integer_),
+    # Fixed-effect & two-way clustering keys
+    state_year = paste0(uf, "_", year),
+    biome_year = paste0(biome_primary, "_", year),
+    # Derived outcome and production intensity variables
+    net_conversion_km2 = conversion_km2 - regrowth_km2,
+    undev_total_lag1_km2 = u_protected_lag1_km2 + u_unprotected_lag1_km2,
+    conversion_rate_undev = if_else(undev_total_lag1_km2 > 0, conversion_km2 / undev_total_lag1_km2, NA_real_),
+    icms_real_per_km2 = icms_real_2025_brl / muni_area_km2,
+    icms_base_real_per_km2 = icms_base_real_2025_brl / muni_area_km2,
+    gdp_base_real_per_km2 = gdp_base_real_2025_brl / muni_area_km2
+  ) |>
+  arrange(year, code_muni)
+
+# Integrity assertions
+expected_rows <- length(PANEL_YEARS) * nrow(muni_master)
+stopifnot(
+  nrow(master_panel) == expected_rows,
+  setequal(unique(master_panel$uf_code), STUDY_UF_CODES),
+  !any(master_panel$uf %in% c("AM", "RR")),
+  sum(is.na(master_panel$delta_l_share)) == 0L,
+  sum(is.na(master_panel$u_unprotected_lag1_km2)) == 0L,
+  sum(is.na(master_panel$uc_all_area_km2)) == 0L
+)
+
+out_master <- file.path(OUT_DIR, "master_muni_year_panel_1986_2024.csv")
+write_csv(master_panel, out_master)
+
+# 6. Audit baseline coverage across treated states
+base_audit <- master_panel |>
+  filter(year == 2024L, treated == 1L) |>
+  group_by(uf, enact_year, baseline_year, sample_role) |>
+  summarise(
+    munis = n(),
+    with_uc_base = sum(has_uc_baseline == 1L, na.rm = TRUE),
+    with_muni_uc_base = sum(has_muni_uc_baseline == 1L, na.rm = TRUE),
+    icms_base_matched = sum(!is.na(icms_base_real_2025_brl)),
+    icms_base_exact_n = sum(icms_base_exact == 1L, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  arrange(enact_year, uf)
+
+cat("Saved:", out_master, "| rows =", nrow(master_panel), "| cols =", ncol(master_panel), "\n\n")
+cat("=== TREATED STATE BASELINE COVERAGE AUDIT ===\n")
+print(base_audit, n = 20)
+```
+
+---
+
+## Specifications 1 & 2 — Callaway & Sant'Anna Staggered DiD Panels
+
+**Methodological Reference:**
+
+- **Callaway, B., & Sant'Anna, P. H. C. (2021) — Staggered Difference-in-Differences Panel Structure (`did::att_gt()`):**
+  - **License:** Peer-reviewed econometric methodology; corresponding `did` R package released under GPL-2.
+  - **APA Citation:** Callaway, B., & Sant'Anna, P. H. C. (2021). Difference-in-differences with multiple time periods. *Journal of Econometrics*, *225*(2), 200–230. https://doi.org/10.1016/j.jeconom.2020.12.001
+
+#### Build Pooled Specification 1 (No Prior UCs), Specification 2 (With Prior UCs), & Ceará Placebo Panels
+
+**Overview:**
+
+1. Extract streamlined, balanced 1986–2024 estimation panels formatted directly for `did::att_gt(yname = "delta_l_share", tname = "year", idname = "muni_id", gname = "g_enact")` and dynamic event-study pre-trend checks (`event_time`).
+2. Construct **Specification 1** (`spec1_did_no_uc_main_6states.csv`): treated municipalities in the 6 core states with zero baseline UCs (`has_uc_baseline == 0`) against the 8 non-Amazon never-treated control states without UCs (`has_uc_1990 == 0`, with `ctrl_never_had_uc` included for strict never-had-UC sensitivity checks).
+3. Construct **Specification 2** (`spec2_did_with_uc_main_6states.csv`): treated municipalities in the 6 core states (`PR, MG, RS, PE, MS, RJ`) with `has_uc_baseline == 1` versus the 8 non-Amazon never-treated control states with `has_uc_1990 == 1`.
+4. Construct the **Ceará placebo panels** (`spec1_did_no_uc_placebo_ce.csv` and `spec2_did_with_uc_placebo_ce.csv`), evaluating both Ceará (`enact_year = 2008`) and all never-treated controls at Ceará's exact baseline year (`2006`), and print sample-size audits for every panel.
+
+```{r}
+#| label: harm-spec1-spec2-pooled
+
+# Columns retained in all Callaway & Sant'Anna estimation panels
+DID_COLS <- c(
+  "muni_id", "code_muni", "municipality_ibge", "uf", "uf_code",
+  "biome_primary", "state_year", "biome_year",
+  "year", "g_enact", "enact_year", "baseline_year", "treated", "D_it", "event_time",
+  "has_raw_icms_e_data", "weighs_muni_ucs", "is_placebo_ce",
+  "delta_l_share", "conversion_km2", "regrowth_km2", "net_conversion_km2", "conversion_rate_undev",
+  "muni_area_km2", "u_unprotected_lag1_km2", "u_protected_lag1_km2",
+  "u_unprotected_lag1_share", "u_protected_lag1_share",
+  "uc_all_area_km2", "uc_all_share", "uc_muni_area_km2", "uc_muni_share",
+  "has_uc_baseline", "has_muni_uc_baseline",
+  "has_uc_1990", "has_uc_by_2012", "has_uc_ever",
+  "icms_real_2025_brl", "gdp_real_2025_brl", "ag_gva_real_2025_brl"
+)
+
+# Helper to export a balanced DiD panel and return its audit summary
+export_did_panel <- function(df, filename, label) {
+  df_out <- df |>
+    select(all_of(DID_COLS)) |>
+    mutate(ctrl_never_had_uc = as.integer(treated == 0L & has_uc_ever == 0L)) |>
+    arrange(muni_id, year)
+
+  # Assert strict panel balance across all 39 years
+  yr_counts <- df_out |> count(muni_id)
+  stopifnot(all(yr_counts$n == length(PANEL_YEARS)))
+
+  write_csv(df_out, file.path(OUT_DIR, filename))
+
+  tibble(
+    dataset = label,
+    file = filename,
+    treated_states = n_distinct(df_out$uf[df_out$treated == 1L]),
+    treated_munis = n_distinct(df_out$code_muni[df_out$treated == 1L]),
+    control_munis = n_distinct(df_out$code_muni[df_out$treated == 0L]),
+    total_rows = nrow(df_out)
+  )
+}
+
+# 1. Specification 1: Extensive margin (no pre-treatment UCs), 6 core treated vs 8 non-Amazon controls
+spec1_main <- master_panel |>
+  filter(
+    (has_raw_icms_e_data == 1L & has_uc_baseline == 0L) |
+      (is_never_treated_control == 1L & has_uc_1990 == 0L)
+  )
+
+# 2. Specification 2: Enactment effect (with pre-treatment UCs), 6 core treated vs 8 non-Amazon controls
+spec2_main <- master_panel |>
+  filter(
+    (has_raw_icms_e_data == 1L & has_uc_baseline == 1L) |
+      (is_never_treated_control == 1L & has_uc_1990 == 1L)
+  )
+
+# 3. Ceará Placebo Panels (CE enacted 2008, baseline 2006; UCs excluded from CE ICMS-E formula)
+# Classify BOTH Ceará and the 8 never-treated controls at Ceará's exact baseline year (2006)
+ce_base_2006 <- master_panel |>
+  filter(year == 2006L, is_placebo_ce == 1L | is_never_treated_control == 1L) |>
+  transmute(
+    code_muni,
+    has_uc_2006 = as.integer(uc_all_area_km2 > 0)
+  )
+
+ce_base_panel <- master_panel |>
+  filter(is_placebo_ce == 1L | is_never_treated_control == 1L) |>
+  left_join(ce_base_2006, by = "code_muni")
+
+spec1_placebo_ce <- ce_base_panel |> filter(has_uc_2006 == 0L)
+spec2_placebo_ce <- ce_base_panel |> filter(has_uc_2006 == 1L)
+
+# 4. Export all 4 pooled/placebo DiD datasets and print audit
+did_audit <- bind_rows(
+  export_did_panel(spec1_main,       "spec1_did_no_uc_main_6states.csv",   "Spec 1: No UC (6 Core States vs 8 Controls)"),
+  export_did_panel(spec1_placebo_ce, "spec1_did_no_uc_placebo_ce.csv",     "Spec 1: No UC (Ceará Placebo vs 8 Controls)"),
+  export_did_panel(spec2_main,       "spec2_did_with_uc_main_6states.csv", "Spec 2: With UC (6 Core States vs 8 Controls)"),
+  export_did_panel(spec2_placebo_ce, "spec2_did_with_uc_placebo_ce.csv",   "Spec 2: With UC (Ceará Placebo vs 8 Controls)")
+)
+
+cat("=== POOLED & PLACEBO STAGGERED DiD SAMPLE AUDIT ===\n")
+print(did_audit, width = Inf)
+```
+
+#### Build State-by-State 2x2 Heterogeneity Panel for Specification 2 (Initial UC x Production)
+
+**Overview:**
+
+1. Iterate over every focal treated state $s$ (the 6 core treated states plus `CE` placebo).
+2. Evaluate **both** treated municipalities in state $s$ and all never-treated control municipalities at year $b_s$, retaining only municipalities with positive UC coverage (`uc_all_area_km2 > 0`) and valid pre-treatment production (`icms_real_2025_brl > 0` at $b_s$, with strict pre-treatment fallback $b_s \pm 1 < \text{enact\_year}_s$).
+3. Assign each municipality to one of four initial-condition groups (`Low UC / Low Prod`, `Low UC / High Prod`, `High UC / Low Prod`, `High UC / High Prod`) using three complementary cutoff definitions:
+   - `group4_state_icms` (primary): cutoffs equal to focal state $s$'s median initial UC share and median baseline real ICMS, applied identically to treated and control municipalities so units inside each cell share comparable baseline levels.
+   - `group4_arm_icms` (balanced controls): cutoffs computed separately within focal state $s$ and within never-treated controls.
+   - `group4_state_gdp` (GDP robustness): cutoffs using focal state $s$'s median initial UC share and median baseline real GDP (evaluated at `max(b_s, 2002)`).
+4. Stack all focal-state 1986–2024 panels into `data/analysis/spec2_did_state_by_state_grouped.csv` (keyed by `focal_state`) and print a cell-count audit showing treated and control counts per `focal_state x group4_state_icms`.
+
+```{r}
+#| label: harm-spec2-state-grouped
+
+# Helper: classify numeric vector into Low/High relative to a cutoff
+bin_hi_lo <- function(x, cutoff, lo_lbl, hi_lbl) {
+  case_when(
+    is.na(x) | is.na(cutoff) ~ NA_character_,
+    x >= cutoff ~ hi_lbl,
+    TRUE ~ lo_lbl
+  )
+}
+
+# Build state-by-state matched control panels for all causally relevant treated states + CE placebo
+focal_states_tbl <- state_class |>
+  filter(has_raw_icms_e_data == 1L | is_placebo_ce == 1L) |>
+  arrange(enact_year, uf)
+
+# Pre-extract compact time-series slices for fast iteration
+icms_ts <- master_panel |> select(code_muni, year, icms_real_2025_brl)
+gdp_ts  <- master_panel |> select(code_muni, year, gdp_real_2025_brl)
+uc_ts   <- master_panel |> select(code_muni, year, uc_all_area_km2, uc_all_share, uc_muni_area_km2, uc_muni_share)
+
+outcome_ts <- master_panel |>
+  select(
+    muni_id, code_muni, uf, biome_primary, state_year, biome_year, year,
+    delta_l_share, conversion_km2, regrowth_km2, conversion_rate_undev,
+    muni_area_km2, u_unprotected_lag1_share, u_protected_lag1_share
+  )
+
+state_group_panels <- pmap(
+  focal_states_tbl |> select(uf, enact_year, baseline_year, has_raw_icms_e_data, is_placebo_ce),
+  function(uf, enact_year, baseline_year, has_raw_icms_e_data, is_placebo_ce) {
+    focal_uf <- uf
+    b_yr <- baseline_year
+    e_yr <- enact_year
+    gdp_yr <- max(b_yr, 2002L)
+
+    # 1. Pool focal treated state + never-treated control states
+    units_s <- muni_with_meta |>
+      filter(uf == focal_uf | is_never_treated_control == 1L) |>
+      transmute(
+        code_muni,
+        unit_uf = uf,
+        is_focal_treated = as.integer(uf == focal_uf),
+        enact_year = e_yr,
+        baseline_year = b_yr
+      )
+
+    # 2. Evaluate UC coverage at exact baseline year b_yr (must have >0 UCs)
+    uc_b <- uc_ts |>
+      filter(year == b_yr) |>
+      select(
+        code_muni,
+        uc_base_km2 = uc_all_area_km2,
+        uc_base_share = uc_all_share,
+        uc_muni_base_km2 = uc_muni_area_km2
+      )
+
+    # 3. Evaluate baseline production at b_yr (strict pre-treatment ICMS fallback b_yr +/- 1 < e_yr)
+    icms_b <- get_baseline_icms(units_s, icms_ts) |>
+      rename(prod_icms_base = icms_base_real_2025_brl)
+
+    gdp_b <- gdp_ts |>
+      filter(year == gdp_yr) |>
+      transmute(code_muni, prod_gdp_base = gdp_real_2025_brl)
+
+    cross_s <- units_s |>
+      left_join(uc_b, by = "code_muni") |>
+      left_join(icms_b, by = "code_muni") |>
+      left_join(gdp_b, by = "code_muni") |>
+      filter(uc_base_km2 > 0)
+
+    # 4. Compute focal-state cutoffs & within-arm cutoffs (medians)
+    tr_s <- cross_s |> filter(is_focal_treated == 1L)
+    ct_s <- cross_s |> filter(is_focal_treated == 0L)
+
+    med_uc_tr   <- median(tr_s$uc_base_share, na.rm = TRUE)
+    med_icms_tr <- median(tr_s$prod_icms_base, na.rm = TRUE)
+    med_gdp_tr  <- median(tr_s$prod_gdp_base, na.rm = TRUE)
+
+    med_uc_ct   <- median(ct_s$uc_base_share, na.rm = TRUE)
+    med_icms_ct <- median(ct_s$prod_icms_base, na.rm = TRUE)
+
+    cross_s <- cross_s |>
+      mutate(
+        # Primary: focal state medians applied to both focal state and controls
+        uc_tier_state = bin_hi_lo(uc_base_share, med_uc_tr, "Low UC", "High UC"),
+        icms_tier_state = bin_hi_lo(prod_icms_base, med_icms_tr, "Low Prod", "High Prod"),
+        gdp_tier_state = bin_hi_lo(prod_gdp_base, med_gdp_tr, "Low Prod", "High Prod"),
+        group4_state_icms = if_else(
+          !is.na(uc_tier_state) & !is.na(icms_tier_state),
+          paste(uc_tier_state, "/", icms_tier_state),
+          NA_character_
+        ),
+        group4_state_gdp = if_else(
+          !is.na(uc_tier_state) & !is.na(gdp_tier_state),
+          paste(uc_tier_state, "/", gdp_tier_state),
+          NA_character_
+        ),
+        # Alternative: within-arm medians (ensures equal control counts across cells)
+        uc_tier_arm = if_else(
+          is_focal_treated == 1L,
+          bin_hi_lo(uc_base_share, med_uc_tr, "Low UC", "High UC"),
+          bin_hi_lo(uc_base_share, med_uc_ct, "Low UC", "High UC")
+        ),
+        icms_tier_arm = if_else(
+          is_focal_treated == 1L,
+          bin_hi_lo(prod_icms_base, med_icms_tr, "Low Prod", "High Prod"),
+          bin_hi_lo(prod_icms_base, med_icms_ct, "Low Prod", "High Prod")
+        ),
+        group4_arm_icms = if_else(
+          !is.na(uc_tier_arm) & !is.na(icms_tier_arm),
+          paste(uc_tier_arm, "/", icms_tier_arm),
+          NA_character_
+        ),
+        focal_state = focal_uf,
+        focal_enact_year = e_yr,
+        focal_baseline_year = b_yr,
+        focal_has_raw_data = has_raw_icms_e_data,
+        focal_is_placebo_ce = is_placebo_ce,
+        gdp_base_exact = as.integer(b_yr >= 2002L),
+        g_enact = if_else(is_focal_treated == 1L, e_yr, 0L)
+      ) |>
+      select(
+        focal_state, focal_enact_year, focal_baseline_year,
+        focal_has_raw_data, focal_is_placebo_ce,
+        code_muni, is_focal_treated, g_enact,
+        uc_base_km2, uc_base_share, uc_muni_base_km2,
+        prod_icms_base, icms_base_exact, prod_gdp_base, gdp_base_exact,
+        group4_state_icms, group4_arm_icms, group4_state_gdp
+      )
+
+    # 5. Expand across all 39 years (1986–2024)
+    cross_s |>
+      inner_join(outcome_ts, by = "code_muni", relationship = "one-to-many") |>
+      mutate(
+        D_it = as.integer(is_focal_treated == 1L & year >= focal_enact_year),
+        event_time = if_else(is_focal_treated == 1L, year - focal_enact_year, NA_integer_)
+      )
+  }
+)
+
+spec2_state_grouped <- bind_rows(state_group_panels) |>
+  arrange(focal_state, muni_id, year)
+
+out_spec2_grp <- file.path(OUT_DIR, "spec2_did_state_by_state_grouped.csv")
+write_csv(spec2_state_grouped, out_spec2_grp)
+
+# Audit cell sizes (treated vs. control municipalities) per focal state and group
+grp_audit <- spec2_state_grouped |>
+  filter(year == 2024L, !is.na(group4_state_icms)) |>
+  group_by(focal_state, focal_baseline_year, group4_state_icms) |>
+  summarise(
+    n_treated = sum(is_focal_treated == 1L),
+    n_control = sum(is_focal_treated == 0L),
+    .groups = "drop"
+  ) |>
+  mutate(cell_label = paste0(n_treated, "T / ", n_control, "C")) |>
+  select(focal_state, focal_baseline_year, group4_state_icms, cell_label) |>
+  pivot_wider(names_from = group4_state_icms, values_from = cell_label)
+
+cat("Saved:", out_spec2_grp, "| rows =", nrow(spec2_state_grouped), "\n\n")
+cat("=== STATE-BY-STATE 2x2 GROUP CELL AUDIT (TREATED / CONTROL MUNIS, STATE CUTOFFS) ===\n")
+print(grp_audit, width = Inf)
+```
+
+---
+
+## Specification 3 — Strategic Effects 2SLS & Shift-Share Instrument ($Z_{i,t}$)
+
+**Data Sources:**
+
+- **Queen Contiguity Adjacency Matrix (`br_muni_contiguity_queen.csv`, derived from IBGE 2025 Municipal Boundaries via `geobr`):**
+  - **License:** Source IBGE cartographic data are public Brazilian federal open data (*Lei nº 12.527/2011*; *Decreto nº 8.777/2016*); `geobr` is MIT-licensed.
+  - **APA Citation:** Pereira, R. H. M., & Gonçalves, C. N. (2024). *geobr: Download official spatial data sets of Brazil* [R package]. IPEA / IBGE. https://ipeagit.github.io/geobr/
+- **CNUC Conservation Units & FUNAI Indigenous Lands (`br_uc_ti_muni_annual.csv`), Harmonized 6-State ICMS-E Transfers (`icms_e_harmonized_6states_1997_2024.csv`), & STN/Base dos Dados Municipal ICMS (`br_icms_muni_annual.csv`):**
+  - **License & APA Citations:** See preceding sections.
+
+#### Construct Leave-Neighborhood-Out Shift-Share Instruments ($Z_{i,t}$)
+
+**Overview:**
+
+1. Load the Queen contiguity adjacency table (`br_muni_contiguity_queen.csv`), restricting to same-state neighbor pairs (`same_state == 1`, which includes each municipality itself via `is_self == 1`, defining $\mathcal{N}(i) \cap \mathcal{S}$) and excluding Fernando de Noronha (`2605459`).
+2. Using the full 1985–2024 CNUC/FUNAI series for the 6 raw-data states (`PR, MG, RS, PE, MS, RJ`), compute exact leave-neighborhood-out state sums at lag $t - 2$:
+   $$S_{-\mathcal{N}(i),\,t-2} = \sum_{j \in \mathcal{S} \setminus \mathcal{N}(i)} c_{j,t-2} = \sum_{k \in \mathcal{S}} c_{k,t-2} - \sum_{j \in \mathcal{N}(i) \cap \mathcal{S}} c_{j,t-2}$$
+   across six definitions of $c$: all UCs (`km2` and `share`), municipal UCs only (`km2` and `share`), and UCs + TIs (`km2` and `share`).
+3. Combine $S_{-\mathcal{N}(i),\,t-2}$ with each municipality's fixed pre-treatment baseline stock $c_{i,-2}$ (`baseline_year = enact_year - 2`) to compute:
+   $$Z_{i,t} = \frac{c_{i,-2}}{c_{i,-2} + \sum_{j \in \mathcal{S} \setminus \mathcal{N}(i)} c_{j,t-2}}$$
+4. Verify the subtraction identity against an independent brute-force municipality-level sum to within $10^{-10}$ and assert that all non-missing instruments lie strictly in $(0, 1]$.
+
+```{r}
+#| label: harm-spec3-shift-share
+
+# 1. Load 6 raw-data states' municipalities and same-state Queen contiguity N(i)
+raw6_ufs <- state_class |>
+  filter(has_raw_icms_e_data == 1L) |>
+  select(uf_code, uf, enact_year, baseline_year)
+
+raw6_munis <- muni_master |>
+  inner_join(raw6_ufs, by = c("uf_code", "uf")) |>
+  select(code_muni, uf_code, uf, enact_year, baseline_year)
+
+adj_same_state <- read_csv(
+  file.path(CLEAN_DIR, "br_muni_contiguity_queen.csv"),
+  col_types = cols(
+    code_muni = col_character(),
+    neighbor_code_muni = col_character(),
+    is_self = col_integer(),
+    same_state = col_integer()
+  )
+) |>
+  mutate(
+    code_muni = str_pad(code_muni, 7, pad = "0"),
+    neighbor_code_muni = str_pad(neighbor_code_muni, 7, pad = "0")
+  ) |>
+  filter(
+    same_state == 1L,
+    code_muni %in% raw6_munis$code_muni,
+    neighbor_code_muni %in% raw6_munis$code_muni
+  )
+
+# Confirm every municipality in the 6 states has a self-pair in N(i)
+stopifnot(setequal(unique(adj_same_state$code_muni), raw6_munis$code_muni))
+
+# 2. Load 1985–2024 CNUC/FUNAI stocks for the 6 states
+C_VARS <- c(
+  "uc_all_area_km2", "uc_all_share",
+  "uc_muni_area_km2", "uc_muni_share",
+  "uc_ti_area_km2", "uc_ti_share"
+)
+
+uc_6s <- read_csv(
+  file.path(CLEAN_DIR, "br_uc_ti_muni_annual.csv"),
+  col_types = cols(year = col_integer(), code_muni = col_character(), .default = col_double())
+) |>
+  mutate(code_muni = str_pad(code_muni, 7, pad = "0")) |>
+  inner_join(raw6_munis, by = "code_muni") |>
+  select(year, code_muni, uf_code, uf, enact_year, baseline_year, all_of(C_VARS))
+
+# 3. Compute state totals and neighborhood totals at lag year (lag_year = t - 2)
+state_sums_lag2 <- uc_6s |>
+  group_by(uf_code, year) |>
+  summarise(across(all_of(C_VARS), ~ sum(.x, na.rm = TRUE), .names = "st_{.col}"), .groups = "drop") |>
+  mutate(target_year = year + 2L) |>
+  select(uf_code, target_year, starts_with("st_"))
+
+nbr_sums_lag2 <- adj_same_state |>
+  select(code_muni, neighbor_code_muni) |>
+  left_join(
+    uc_6s |> select(year, neighbor_code_muni = code_muni, all_of(C_VARS)),
+    by = "neighbor_code_muni",
+    relationship = "many-to-many"
+  ) |>
+  group_by(code_muni, year) |>
+  summarise(across(all_of(C_VARS), ~ sum(.x, na.rm = TRUE), .names = "nbr_{.col}"), .groups = "drop") |>
+  mutate(target_year = year + 2L) |>
+  select(code_muni, target_year, starts_with("nbr_"))
+
+# Extract fixed baseline stock c_{i, -2} at each state's baseline_year
+base_c_6s <- uc_6s |>
+  filter(year == baseline_year) |>
+  select(code_muni, uf_code, all_of(C_VARS)) |>
+  rename_with(~ paste0("base_", .x), all_of(C_VARS))
+
+# 4. Assemble shift-share instruments Z_{i,t} for target_year in 1987..2024
+shift_share_6s <- nbr_sums_lag2 |>
+  filter(target_year %in% PANEL_YEARS) |>
+  left_join(base_c_6s, by = "code_muni") |>
+  left_join(state_sums_lag2, by = c("uf_code", "target_year")) |>
+  mutate(
+    # Leave-neighborhood-out sums S_{-N(i), t-2} (clamped at 0 against floating-point epsilon)
+    other_uc_all_km2    = pmax(st_uc_all_area_km2  - nbr_uc_all_area_km2,  0.0),
+    other_uc_all_share  = pmax(st_uc_all_share     - nbr_uc_all_share,     0.0),
+    other_uc_muni_km2   = pmax(st_uc_muni_area_km2 - nbr_uc_muni_area_km2, 0.0),
+    other_uc_muni_share = pmax(st_uc_muni_share    - nbr_uc_muni_share,    0.0),
+    other_uc_ti_km2     = pmax(st_uc_ti_area_km2   - nbr_uc_ti_area_km2,   0.0),
+    other_uc_ti_share   = pmax(st_uc_ti_share      - nbr_uc_ti_share,      0.0),
+    # Shift-share instruments Z_{i,t} = c_{i,-2} / (c_{i,-2} + S_{-N(i), t-2})
+    z_uc_all_km2    = if_else(base_uc_all_area_km2  > 0, base_uc_all_area_km2  / (base_uc_all_area_km2  + other_uc_all_km2),    NA_real_),
+    z_uc_all_share  = if_else(base_uc_all_share     > 0, base_uc_all_share     / (base_uc_all_share     + other_uc_all_share),  NA_real_),
+    z_uc_muni_km2   = if_else(base_uc_muni_area_km2 > 0, base_uc_muni_area_km2 / (base_uc_muni_area_km2 + other_uc_muni_km2),   NA_real_),
+    z_uc_muni_share = if_else(base_uc_muni_share    > 0, base_uc_muni_share    / (base_uc_muni_share    + other_uc_muni_share), NA_real_),
+    z_uc_ti_km2     = if_else(base_uc_ti_area_km2   > 0, base_uc_ti_area_km2   / (base_uc_ti_area_km2   + other_uc_ti_km2),     NA_real_),
+    z_uc_ti_share   = if_else(base_uc_ti_share      > 0, base_uc_ti_share      / (base_uc_ti_share      + other_uc_ti_share),   NA_real_)
+  ) |>
+  rename(year = target_year) |>
+  select(
+    year, code_muni,
+    other_uc_all_km2, other_uc_muni_km2,
+    z_uc_all_km2, z_uc_all_share,
+    z_uc_muni_km2, z_uc_muni_share,
+    z_uc_ti_km2, z_uc_ti_share
+  )
+
+# 5. Independent brute-force verification on one non-trivial municipality-year
+test_row <- shift_share_6s |> filter(year == 2020L, !is.na(z_uc_all_km2)) |> slice_head(n = 1L)
+test_code <- test_row$code_muni
+test_uf <- substr(test_code, 1, 2)
+test_nbrs <- adj_same_state |> filter(code_muni == test_code) |> pull(neighbor_code_muni)
+
+bf_base <- uc_6s |> filter(code_muni == test_code, year == baseline_year) |> pull(uc_all_area_km2)
+bf_other <- uc_6s |>
+  filter(uf_code == test_uf, year == 2018L, !(code_muni %in% test_nbrs)) |>
+  summarise(s = sum(uc_all_area_km2, na.rm = TRUE)) |>
+  pull(s)
+bf_z <- bf_base / (bf_base + bf_other)
+
+stopifnot(
+  abs(test_row$z_uc_all_km2 - bf_z) < 1e-10,
+  all(shift_share_6s$z_uc_all_km2[!is.na(shift_share_6s$z_uc_all_km2)] > 0),
+  all(shift_share_6s$z_uc_all_km2[!is.na(shift_share_6s$z_uc_all_km2)] <= 1 + 1e-12)
+)
+
+cat(
+  "Shift-share verification PASSED (code_muni =", test_code,
+  "| exact diff =", format(abs(test_row$z_uc_all_km2 - bf_z), scientific = TRUE), ")\n"
+)
+```
+
+#### Build Specification 3 2SLS Panels (All UCs & Municipal UCs Only) with 2x2 Heterogeneity Splits
+
+**Overview:**
+
+1. Join the shift-share instruments (`shift_share_6s`) to the 6 raw-data states' post-treatment panel (`year >= enact_year`, non-missing `icms_e_uc_real_2025_brl`, positive pre-treatment baseline ICMS `icms_base_real_2025_brl > 0`).
+2. Compute the endogenous treatment intensity regressor $\rho_{i,t} = \text{ICMS-E}^{\text{UC}}_{i,t} / \text{ICMS}_{i,-2}$ (`rho_uc`, plus `rho_total` using total ICMS-E and 99th-percentile winsorized `rho_uc_w99` for outlier diagnostics).
+3. Construct two analysis-ready 2SLS panels—formatted directly for `fixest::feols()` with municipality clustering (`code_muni`), two-way clustering (`~ code_muni + state_year`), and heteroskedasticity-robust SEs (`vcov = "HC1"`):
+   - **`spec3_iv_2sls_all_uc.csv`:** Municipalities with positive baseline UCs (`has_uc_baseline == 1`), with 4-group heterogeneity labels computed from **unique-municipality** medians (`group4_pooled_icms`, `group4_within_state_icms`, `group4_pooled_gdp`, `group4_within_state_gdp`) so states with longer time series do not weight the cutoffs.
+   - **`spec3_iv_2sls_muni_uc.csv`:** Parallel panel restricted to municipalities with positive baseline **municipal** UCs (`has_muni_uc_baseline == 1`).
+4. Print state-by-state coverage, first-stage correlation diagnostics, and 2x2 group sample-size audits for both panels.
+
+```{r}
+#| label: harm-spec3-2sls-panels
+
+# Helper: attach unique-municipality 2x2 median-split heterogeneity labels
+add_spec3_groups <- function(panel_df, uc_col) {
+  # Compute medians over UNIQUE municipalities so longer-series states (e.g., PR) do not dominate
+  muni_cross <- panel_df |>
+    distinct(
+      code_muni, uf,
+      uc_val = .data[[uc_col]],
+      icms_base_real_2025_brl,
+      gdp_base_real_2025_brl
+    )
+
+  med_uc_pool   <- median(muni_cross$uc_val, na.rm = TRUE)
+  med_icms_pool <- median(muni_cross$icms_base_real_2025_brl, na.rm = TRUE)
+  med_gdp_pool  <- median(muni_cross$gdp_base_real_2025_brl, na.rm = TRUE)
+
+  state_meds <- muni_cross |>
+    group_by(uf) |>
+    summarise(
+      med_uc_st = median(uc_val, na.rm = TRUE),
+      med_icms_st = median(icms_base_real_2025_brl, na.rm = TRUE),
+      med_gdp_st = median(gdp_base_real_2025_brl, na.rm = TRUE),
+      .groups = "drop"
+    )
+
+  muni_groups <- muni_cross |>
+    left_join(state_meds, by = "uf") |>
+    mutate(
+      uc_p   = bin_hi_lo(uc_val, med_uc_pool, "Low UC", "High UC"),
+      icms_p = bin_hi_lo(icms_base_real_2025_brl, med_icms_pool, "Low Prod", "High Prod"),
+      gdp_p  = bin_hi_lo(gdp_base_real_2025_brl, med_gdp_pool, "Low Prod", "High Prod"),
+      uc_s   = bin_hi_lo(uc_val, med_uc_st, "Low UC", "High UC"),
+      icms_s = bin_hi_lo(icms_base_real_2025_brl, med_icms_st, "Low Prod", "High Prod"),
+      gdp_s  = bin_hi_lo(gdp_base_real_2025_brl, med_gdp_st, "Low Prod", "High Prod"),
+      group4_pooled_icms       = if_else(!is.na(uc_p) & !is.na(icms_p), paste(uc_p, "/", icms_p), NA_character_),
+      group4_within_state_icms = if_else(!is.na(uc_s) & !is.na(icms_s), paste(uc_s, "/", icms_s), NA_character_),
+      group4_pooled_gdp        = if_else(!is.na(uc_p) & !is.na(gdp_p),  paste(uc_p, "/", gdp_p),  NA_character_),
+      group4_within_state_gdp  = if_else(!is.na(uc_s) & !is.na(gdp_s),  paste(uc_s, "/", gdp_s),  NA_character_)
+    ) |>
+    select(
+      code_muni,
+      group4_pooled_icms, group4_within_state_icms,
+      group4_pooled_gdp, group4_within_state_gdp
+    )
+
+  panel_df |> left_join(muni_groups, by = "code_muni")
+}
+
+# 1. Build base post-treatment 6-state IV dataset
+iv_base <- master_panel |>
+  filter(
+    has_raw_icms_e_data == 1L,
+    year >= enact_year,
+    !is.na(icms_e_uc_real_2025_brl),
+    !is.na(icms_base_real_2025_brl),
+    icms_base_real_2025_brl > 0
+  ) |>
+  left_join(shift_share_6s, by = c("year", "code_muni")) |>
+  mutate(
+    # Endogenous treatment intensity: ICMS-E return in year t / baseline ICMS in period -2
+    rho_uc = icms_e_uc_real_2025_brl / icms_base_real_2025_brl,
+    rho_total = icms_e_total_real_2025_brl / icms_base_real_2025_brl,
+    rho_muni_uc = icms_e_muni_uc_real_2025_brl / icms_base_real_2025_brl
+  ) |>
+  select(
+    # Identifiers, fixed effects, & clustering keys
+    muni_id, code_muni, municipality_ibge, uf, uf_code,
+    biome_primary, state_year, biome_year, year, enact_year, baseline_year, event_time,
+    icms_e_data_type, icms_base_year, icms_base_exact, gdp_base_exact,
+    # Outcomes
+    delta_l_share, conversion_km2, regrowth_km2, net_conversion_km2, conversion_rate_undev,
+    # Endogenous regressors & underlying fiscal components
+    rho_uc, rho_total, rho_muni_uc,
+    icms_e_uc_real_2025_brl, icms_e_total_real_2025_brl,
+    icms_base_real_2025_brl, gdp_base_real_2025_brl, ag_gva_base_real_2025_brl,
+    # Shift-share instruments Z_{i,t}
+    z_uc_all_km2, z_uc_all_share, z_uc_muni_km2, z_uc_muni_share, z_uc_ti_km2, z_uc_ti_share,
+    other_uc_all_km2, other_uc_muni_km2,
+    # Baseline UC stocks & lagged undeveloped land controls
+    has_uc_baseline, has_muni_uc_baseline,
+    uc_all_base_km2, uc_all_base_share, uc_muni_base_km2, uc_muni_base_share, uc_ti_base_km2,
+    muni_area_km2, u_unprotected_lag1_km2, u_protected_lag1_km2,
+    u_unprotected_lag1_share, u_protected_lag1_share
+  )
+
+# 2. Specification 3A: All UCs (municipalities with c_{i, -2} > 0)
+spec3_all_uc <- iv_base |>
+  filter(has_uc_baseline == 1L, !is.na(z_uc_all_km2)) |>
+  mutate(
+    rho_uc_w99 = pmin(rho_uc, quantile(rho_uc, 0.99, na.rm = TRUE))
+  ) |>
+  add_spec3_groups("uc_all_base_share") |>
+  arrange(uf, muni_id, year)
+
+out_spec3_all <- file.path(OUT_DIR, "spec3_iv_2sls_all_uc.csv")
+write_csv(spec3_all_uc, out_spec3_all)
+
+# 3. Specification 3B: Municipal UCs only (municipalities with c^{muni}_{i, -2} > 0)
+spec3_muni_uc <- iv_base |>
+  filter(has_muni_uc_baseline == 1L, !is.na(z_uc_muni_km2)) |>
+  mutate(
+    rho_uc_w99 = pmin(rho_uc, quantile(rho_uc, 0.99, na.rm = TRUE))
+  ) |>
+  add_spec3_groups("uc_muni_base_share") |>
+  arrange(uf, muni_id, year)
+
+out_spec3_muni <- file.path(OUT_DIR, "spec3_iv_2sls_muni_uc.csv")
+write_csv(spec3_muni_uc, out_spec3_muni)
+
+# 4. State-by-state & 2x2 group audits for Specification 3
+audit_s3_all <- spec3_all_uc |>
+  group_by(uf) |>
+  summarise(
+    yr_span = paste0(min(year), "-", max(year)),
+    munis = n_distinct(code_muni),
+    rows = n(),
+    mean_rho = round(mean(rho_uc, na.rm = TRUE), 4),
+    p99_rho = round(quantile(rho_uc, 0.99, na.rm = TRUE), 4),
+    cor_z_km2_rho = round(cor(z_uc_all_km2, rho_uc, use = "complete.obs"), 3),
+    cor_z_sh_rho  = round(cor(z_uc_all_share, rho_uc, use = "complete.obs"), 3),
+    .groups = "drop"
+  )
+
+audit_s3_muni <- spec3_muni_uc |>
+  group_by(uf) |>
+  summarise(
+    yr_span = paste0(min(year), "-", max(year)),
+    munis = n_distinct(code_muni),
+    rows = n(),
+    mean_rho = round(mean(rho_uc, na.rm = TRUE), 4),
+    cor_z_muni_km2 = round(cor(z_uc_muni_km2, rho_uc, use = "complete.obs"), 3),
+    .groups = "drop"
+  )
+
+cat("Saved:", out_spec3_all, "| rows =", nrow(spec3_all_uc), "\n")
+cat("Saved:", out_spec3_muni, "| rows =", nrow(spec3_muni_uc), "\n\n")
+
+cat("=== SPEC 3A AUDIT: ALL UCs 2SLS PANEL (6 RAW-DATA STATES) ===\n")
+print(audit_s3_all, width = Inf)
+
+cat("\n=== SPEC 3A 2x2 GROUP COUNTS (POOLED MEDIANS) ===\n")
+print(
+  spec3_all_uc |>
+    group_by(group4_pooled_icms) |>
+    summarise(munis = n_distinct(code_muni), rows = n(), .groups = "drop")
+)
+
+cat("\n=== SPEC 3B AUDIT: MUNICIPAL UCs ONLY 2SLS PANEL ===\n")
+print(audit_s3_muni, width = Inf)
+```
+
+---
+
+## Municipal Border Stability — Minimum Comparable Areas (AMC)
+
+**Data Sources:**
+
+- **Ehrl, P. (2017) & Instituto Brasileiro de Geografia e Estatística (IBGE) — *Áreas Mínimas Comparáveis (AMC) 1872–2010* (`basedosdados.br_ibge_amc.municipio_de_para`), augmented with IBGE 2013 municipal emancipation records:**
+  - **License:** Source IBGE cartographic/administrative records are public Brazilian federal open data (*Lei nº 12.527/2011*; *Decreto nº 8.777/2016*); Base dos Dados harmonized BigQuery tables are published under **CC BY 4.0**.
+  - **APA Citation:** Ehrl, P. (2017). Minimum comparable areas for the period 1872–2010: An aggregation of Brazilian municipalities. *Estudos Econômicos*, *47*(1), 215–229. https://doi.org/10.1590/0101-416147182phe; Base dos Dados. (n.d.). *Áreas Mínimas Comparáveis (AMC)* [Data set]. https://basedosdados.org/dataset/br-ibge-amc
+
+#### Download & Clean IBGE Minimum Comparable Areas Crosswalk (1980–2025)
+
+**Overview:**
+
+1. Query `basedosdados.br_ibge_amc.municipio_de_para` via BigQuery Sandbox for `ano_para = 2010` and `ano_de IN (1980, 1991)` (< 1 MB scanned; $0 under BigQuery's 1 TiB/month free tier) and cache the raw extract to `data/raw/geospatial/ibge_amc_1980_1991_2010.csv`.
+2. Identify municipalities whose borders remained completely unchanged (`amc_count == 1`) from 1980–2010 and 1991–2010, and layer on the four post-2010 municipal splits (2013 installations) inside the 15 study states (`Paraíso das Águas` in MS, `Pinto Bandeira` in RS, and `Pescaria Brava` & `Balneário Rincão` in SC, plus their parent municipalities).
+3. Merge onto `data/clean/br_municipalities_master.csv`, export `data/clean/br_ibge_amc_1980_2025.csv`, and print a state-level border-stability audit.
+
+```{python}
+#| label: amc-download-clean
+
+import os
+from pathlib import Path
+
+import pandas as pd
+import pydata_google_auth
+from google.cloud import bigquery
+
+# Configuration
+RAW_DIR = Path("data/raw/geospatial")
+CLEAN_DIR = Path("data/clean")
+RAW_DIR.mkdir(parents=True, exist_ok=True)
+CLEAN_DIR.mkdir(parents=True, exist_ok=True)
+FORCE_DOWNLOAD = False
+
+PROJECT_ID = os.environ.get("GCP_PROJECT_ID", "econ526")
+RAW_CSV = RAW_DIR / "ibge_amc_1980_1991_2010.csv"
+OUT_CSV = CLEAN_DIR / "br_ibge_amc_1980_2025.csv"
+
+QUERY = """
+SELECT
+    ano_de,
+    ano_para,
+    id_amc,
+    id_municipio AS code_muni
+FROM `basedosdados.br_ibge_amc.municipio_de_para`
+WHERE ano_para = 2010 AND ano_de IN (1980, 1991)
+"""
+
+# 1. Query BigQuery Sandbox (< 1 MB scanned; free tier) or reuse cached CSV
+if not RAW_CSV.exists() or FORCE_DOWNLOAD:
+    credentials = pydata_google_auth.get_user_credentials(
+        ["https://www.googleapis.com/auth/bigquery"],
+        auth_local_webserver=True,
+    )
+    client = bigquery.Client(project=PROJECT_ID, credentials=credentials)
+    amc_raw = pd.DataFrame([dict(row) for row in client.query(QUERY).result()])
+    amc_raw.to_csv(RAW_CSV, index=False)
+    print(f"Downloaded IBGE AMC crosswalk: {RAW_CSV} | shape={amc_raw.shape}")
+else:
+    amc_raw = pd.read_csv(RAW_CSV, dtype={"code_muni": str, "id_amc": str})
+    print(f"Loaded cached IBGE AMC crosswalk: {RAW_CSV} | shape={amc_raw.shape}")
+
+amc_raw["code_muni"] = amc_raw["code_muni"].astype(str).str.strip().str.zfill(7)
+
+# 2. Post-2010 municipal splits (2013 installations) inside the 15 study states:
+# - MS: Paraiso das Aguas (5006275) <- Agua Clara (5000203), Costa Rica (5003256), Chapadao do Sul (5002951)
+# - RS: Pinto Bandeira (4314548) <- Bento Goncalves (4302105)
+# - SC: Pescaria Brava (4212650) <- Laguna (4209409); Balneario Rincao (4220000) <- Icara (4207007)
+POST_2010_CHANGED = {
+    "5006275", "5000203", "5003256", "5002951",
+    "4314548", "4302105",
+    "4212650", "4209409", "4220000", "4207007",
+}
+
+
+def summarize_amc_period(df: pd.DataFrame, start_yr: int) -> pd.DataFrame:
+    """Flag municipalities belonging to a 1-to-1 unchanged AMC since `start_yr`."""
+    sub = df[df["ano_de"] == start_yr].drop_duplicates(subset=["code_muni"]).copy()
+    amc_sizes = sub.groupby("id_amc")["code_muni"].transform("size")
+    sub[f"amc_{start_yr}_2010"] = sub["id_amc"].astype(str)
+    sub[f"unchanged_{start_yr}_2025"] = (
+        (amc_sizes == 1) & (~sub["code_muni"].isin(POST_2010_CHANGED))
+    ).astype(int)
+    return sub[["code_muni", f"amc_{start_yr}_2010", f"unchanged_{start_yr}_2025"]]
+
+
+# 3. Merge onto 2025 municipal master roster and export
+muni_all = pd.read_csv(
+    CLEAN_DIR / "br_municipalities_master.csv", dtype={"code_muni": str}
+)[["code_muni", "uf"]]
+muni_all["code_muni"] = muni_all["code_muni"].str.zfill(7)
+
+amc_clean = (
+    muni_all
+    .merge(summarize_amc_period(amc_raw, 1980), on="code_muni", how="left")
+    .merge(summarize_amc_period(amc_raw, 1991), on="code_muni", how="left")
+)
+for col in ("unchanged_1980_2025", "unchanged_1991_2025"):
+    amc_clean[col] = amc_clean[col].fillna(0).astype(int)
+amc_clean["changed_post_2010"] = amc_clean["code_muni"].isin(POST_2010_CHANGED).astype(int)
+
+amc_clean.drop(columns=["uf"]).to_csv(OUT_CSV, index=False)
+print(
+    f"Saved: {OUT_CSV} | rows={len(amc_clean)} | "
+    f"unchanged 1980-2025={amc_clean['unchanged_1980_2025'].sum()} | "
+    f"unchanged 1991-2025={amc_clean['unchanged_1991_2025'].sum()}"
+)
+```
+
+---
+
+## Border-Stability Robustness Panels (Ruggiero et al., 2022)
+
+**Methodological Reference:**
+
+- **Ruggiero, P. G. C., Pfaff, A., Nichols, E., Rosa, M., & Metzger, J. P. (2022) — Unchanged-Border Municipal Sample Design:**
+  - **License:** Peer-reviewed methodology; IBGE/Ehrl AMC crosswalk published under **CC BY 4.0** via Base dos Dados.
+  - **APA Citation:** Ruggiero, P. G. C., Pfaff, A., Nichols, E., Rosa, M., & Metzger, J. P. (2022). Election cycles affect deforestation within Brazil's Atlantic Forest. *Ecological Economics*, *191*, 107219. https://doi.org/10.1016/j.ecolecon.2021.107219
+
+#### Attach Border-Stability Flags & Export Border-Unchanged Companion Panels
+
+**Overview:**
+
+1. Load `data/clean/br_ibge_amc_1980_2025.csv` produced in the preceding `amc-download-clean` chunk.
+2. Attach `unchanged_1980_2025`, `unchanged_1991_2025`, and `changed_post_2010` to `master_muni_year_panel_1986_2024.csv` and all full-sample estimation panels so every specification can be run both **with** all 2025 municipalities and **without** border-changed municipalities.
+3. Export dedicated border-unchanged (`unchanged_1980_2025 == 1L`) companion CSVs (`*_unchanged.csv`) for Specifications 1, 2 (pooled, Ceará placebo, and state-by-state 2x2 grouped with medians recomputed strictly on the unchanged sample), and 3 (all-UC and municipal-UC 2SLS with medians recomputed on the unchanged sample while preserving full-mesh shift-share instruments $Z_{i,t}$).
+4. Print a side-by-side sample-size audit comparing full-sample vs. border-unchanged municipality counts across all specifications.
+
+```{r}
+#| label: harm-border-unchanged-panels
+
+# 1. Load AMC border-stability flags from Notebook 2
+amc_path <- file.path(CLEAN_DIR, "br_ibge_amc_1980_2025.csv")
+if (!file.exists(amc_path)) {
+  stop("Missing ", amc_path, " — run the preceding amc-download-clean chunk first.")
+}
+
+amc_flags <- read_csv(
+  amc_path,
+  col_types = cols(
+    code_muni = col_character(),
+    amc_1980_2010 = col_character(),
+    amc_1991_2010 = col_character(),
+    .default = col_integer()
+  )
+) |>
+  mutate(code_muni = str_pad(code_muni, 7, pad = "0"))
+
+# Self-contained helper for High/Low median binning
+bin_hi_lo_local <- function(x, cutoff, lo_lbl, hi_lbl) {
+  case_when(
+    is.na(x) | is.na(cutoff) ~ NA_character_,
+    x >= cutoff ~ hi_lbl,
+    TRUE ~ lo_lbl
+  )
+}
+
+attach_amc_flags <- function(df) {
+  df |>
+    select(-any_of(c("amc_1980_2010", "amc_1991_2010", "unchanged_1980_2025", "unchanged_1991_2025", "changed_post_2010"))) |>
+    left_join(amc_flags, by = "code_muni")
+}
+
+# 2. Attach border-stability flags to master panel (overwrite in place)
+master_flagged <- read_csv(file.path(OUT_DIR, "master_muni_year_panel_1986_2024.csv"), show_col_types = FALSE) |>
+  mutate(code_muni = str_pad(as.character(code_muni), 7, pad = "0")) |>
+  attach_amc_flags()
+write_csv(master_flagged, file.path(OUT_DIR, "master_muni_year_panel_1986_2024.csv"))
+
+# 3. Pooled & Placebo DiD panels (Specs 1 & 2): attach flags + write unchanged_1980_2025 companions
+did_files <- c(
+  "spec1_did_no_uc_main_6states.csv",
+  "spec1_did_no_uc_placebo_ce.csv",
+  "spec2_did_with_uc_main_6states.csv",
+  "spec2_did_with_uc_placebo_ce.csv"
+)
+
+audit_rows <- map_dfr(did_files, function(fname) {
+  full_df <- read_csv(file.path(OUT_DIR, fname), show_col_types = FALSE) |>
+    mutate(code_muni = str_pad(as.character(code_muni), 7, pad = "0")) |>
+    attach_amc_flags()
+  write_csv(full_df, file.path(OUT_DIR, fname))
+
+  unch_df <- full_df |> filter(unchanged_1980_2025 == 1L)
+  unch_fname <- sub("\\.csv$", "_unchanged.csv", fname)
+  write_csv(unch_df, file.path(OUT_DIR, unch_fname))
+
+  tibble(
+    panel = sub("\\.csv$", "", fname),
+    full_munis = n_distinct(full_df$code_muni),
+    unchanged_munis = n_distinct(unch_df$code_muni),
+    pct_retained = round(100 * unchanged_munis / full_munis, 1)
+  )
+})
+
+# 4. Spec 2 State-by-State 2x2 Grouped Panel: filter unchanged & recompute exact medians
+s2_grp_full <- read_csv(file.path(OUT_DIR, "spec2_did_state_by_state_grouped.csv"), show_col_types = FALSE) |>
+  mutate(code_muni = str_pad(as.character(code_muni), 7, pad = "0")) |>
+  attach_amc_flags()
+write_csv(s2_grp_full, file.path(OUT_DIR, "spec2_did_state_by_state_grouped.csv"))
+
+s2_grp_unch <- s2_grp_full |>
+  filter(unchanged_1980_2025 == 1L) |>
+  group_by(focal_state) |>
+  group_modify(function(df_s, key) {
+    cross <- df_s |> distinct(code_muni, is_focal_treated, uc_base_share, prod_icms_base, prod_gdp_base)
+    tr <- cross |> filter(is_focal_treated == 1L)
+    ct <- cross |> filter(is_focal_treated == 0L)
+
+    med_uc_tr   <- median(tr$uc_base_share, na.rm = TRUE)
+    med_icms_tr <- median(tr$prod_icms_base, na.rm = TRUE)
+    med_gdp_tr  <- median(tr$prod_gdp_base, na.rm = TRUE)
+    med_uc_ct   <- median(ct$uc_base_share, na.rm = TRUE)
+    med_icms_ct <- median(ct$prod_icms_base, na.rm = TRUE)
+
+    cross_grp <- cross |>
+      mutate(
+        uc_t   = bin_hi_lo_local(uc_base_share, med_uc_tr, "Low UC", "High UC"),
+        icms_t = bin_hi_lo_local(prod_icms_base, med_icms_tr, "Low Prod", "High Prod"),
+        gdp_t  = bin_hi_lo_local(prod_gdp_base, med_gdp_tr, "Low Prod", "High Prod"),
+        uc_a   = if_else(is_focal_treated == 1L, uc_t, bin_hi_lo_local(uc_base_share, med_uc_ct, "Low UC", "High UC")),
+        icms_a = if_else(is_focal_treated == 1L, icms_t, bin_hi_lo_local(prod_icms_base, med_icms_ct, "Low Prod", "High Prod")),
+        group4_state_icms = if_else(!is.na(uc_t) & !is.na(icms_t), paste(uc_t, "/", icms_t), NA_character_),
+        group4_state_gdp  = if_else(!is.na(uc_t) & !is.na(gdp_t),  paste(uc_t, "/", gdp_t),  NA_character_),
+        group4_arm_icms   = if_else(!is.na(uc_a) & !is.na(icms_a), paste(uc_a, "/", icms_a), NA_character_)
+      ) |>
+      select(code_muni, group4_state_icms, group4_arm_icms, group4_state_gdp)
+
+    df_s |>
+      select(-group4_state_icms, -group4_arm_icms, -group4_state_gdp) |>
+      left_join(cross_grp, by = "code_muni")
+  }) |>
+  ungroup() |>
+  arrange(focal_state, muni_id, year)
+
+write_csv(s2_grp_unch, file.path(OUT_DIR, "spec2_did_state_by_state_grouped_unchanged.csv"))
+
+# 5. Spec 3 2SLS Panels (All UCs & Municipal UCs): preserve full-mesh Z_{i,t}, recompute 2x2 medians
+recompute_spec3_unchanged <- function(fname, uc_col) {
+  full_df <- read_csv(file.path(OUT_DIR, fname), show_col_types = FALSE) |>
+    mutate(code_muni = str_pad(as.character(code_muni), 7, pad = "0")) |>
+    attach_amc_flags()
+  write_csv(full_df, file.path(OUT_DIR, fname))
+
+  unch_df <- full_df |> filter(unchanged_1980_2025 == 1L)
+  muni_cross <- unch_df |>
+    distinct(code_muni, uf, uc_val = .data[[uc_col]], icms_base_real_2025_brl, gdp_base_real_2025_brl)
+
+  med_uc_p   <- median(muni_cross$uc_val, na.rm = TRUE)
+  med_icms_p <- median(muni_cross$icms_base_real_2025_brl, na.rm = TRUE)
+  med_gdp_p  <- median(muni_cross$gdp_base_real_2025_brl, na.rm = TRUE)
+
+  st_meds <- muni_cross |>
+    group_by(uf) |>
+    summarise(
+      med_uc_s = median(uc_val, na.rm = TRUE),
+      med_icms_s = median(icms_base_real_2025_brl, na.rm = TRUE),
+      med_gdp_s = median(gdp_base_real_2025_brl, na.rm = TRUE),
+      .groups = "drop"
+    )
+
+  muni_grps <- muni_cross |>
+    left_join(st_meds, by = "uf") |>
+    mutate(
+      uc_p = bin_hi_lo_local(uc_val, med_uc_p, "Low UC", "High UC"),
+      ic_p = bin_hi_lo_local(icms_base_real_2025_brl, med_icms_p, "Low Prod", "High Prod"),
+      gd_p = bin_hi_lo_local(gdp_base_real_2025_brl, med_gdp_p, "Low Prod", "High Prod"),
+      uc_s = bin_hi_lo_local(uc_val, med_uc_s, "Low UC", "High UC"),
+      ic_s = bin_hi_lo_local(icms_base_real_2025_brl, med_icms_s, "Low Prod", "High Prod"),
+      gd_s = bin_hi_lo_local(gdp_base_real_2025_brl, med_gdp_s, "Low Prod", "High Prod"),
+      group4_pooled_icms       = if_else(!is.na(uc_p) & !is.na(ic_p), paste(uc_p, "/", ic_p), NA_character_),
+      group4_within_state_icms = if_else(!is.na(uc_s) & !is.na(ic_s), paste(uc_s, "/", ic_s), NA_character_),
+      group4_pooled_gdp        = if_else(!is.na(uc_p) & !is.na(gd_p), paste(uc_p, "/", gd_p), NA_character_),
+      group4_within_state_gdp  = if_else(!is.na(uc_s) & !is.na(gd_s), paste(uc_s, "/", gd_s), NA_character_)
+    ) |>
+    select(code_muni, group4_pooled_icms, group4_within_state_icms, group4_pooled_gdp, group4_within_state_gdp)
+
+  unch_out <- unch_df |>
+    select(-group4_pooled_icms, -group4_within_state_icms, -group4_pooled_gdp, -group4_within_state_gdp) |>
+    left_join(muni_grps, by = "code_muni") |>
+    mutate(rho_uc_w99 = pmin(rho_uc, quantile(rho_uc, 0.99, na.rm = TRUE))) |>
+    arrange(uf, muni_id, year)
+
+  unch_fname <- sub("\\.csv$", "_unchanged.csv", fname)
+  write_csv(unch_out, file.path(OUT_DIR, unch_fname))
+
+  tibble(
+    panel = sub("\\.csv$", "", fname),
+    full_munis = n_distinct(full_df$code_muni),
+    unchanged_munis = n_distinct(unch_out$code_muni),
+    pct_retained = round(100 * unchanged_munis / full_munis, 1)
+  )
+}
+
+s3_audit <- bind_rows(
+  recompute_spec3_unchanged("spec3_iv_2sls_all_uc.csv",  "uc_all_base_share"),
+  recompute_spec3_unchanged("spec3_iv_2sls_muni_uc.csv", "uc_muni_base_share")
+)
+
+cat("=== BORDER-UNCHANGED (1980-2025) VS FULL SAMPLE AUDIT ===\n")
+print(bind_rows(audit_rows, s3_audit), width = Inf)
+```
+
+#### Share-Normalized Fiscal Salience ($\rho_{i,t}^{\text{share}}$) & Cross-Era Production Splits
+
+**Overview:**
+
+1. Load state-year municipal ICMS totals (`state_icms_real_2025_brl`) from `data/clean/br_icms_muni_annual.csv` to compute each municipality's predetermined baseline state ICMS share ($s_{i,b_s}^{\text{ICMS}} = \text{ICMS}_{i,b_s} / \sum_{j \in \mathcal{S}} \text{ICMS}_{j,b_s}$).
+2. Attach share-normalized fiscal salience variables (`rho_uc_share_norm`, `rho_uc_share_norm_w99`, `rho_uc_share_norm_log1p`, `rho_total_share_norm`, `rho_muni_uc_share_norm`, and `rho_uc_log1p`) to all four Specification 3 2SLS panels (full and `unchanged_1980_2025`, for both All UCs and Municipal UCs only), eliminating pre-*Plano Real* hyperinflation compression in Paraná (1991) and 1995–2024 macro state ICMS drift across cohorts.
+3. Add a cross-era-invariant pooled 2x2 heterogeneity label (`group4_pooled_icms_share`, splitting on `icms_base_share` rather than raw baseline BRL) computed over unique municipalities in each panel.
+4. Overwrite the four Specification 3 CSVs in `data/analysis/` and print a 6-state first-stage correlation audit for both All UCs and Municipal UCs.
+
+```{r}
+#| label: harm-spec3-rho-share-norm
+
+# 1. Load state-year municipal ICMS pools (constant 2025 BRL)
+state_icms_pool <- read_csv(
+  file.path(CLEAN_DIR, "br_icms_muni_annual.csv"),
+  col_types = cols(
+    year = col_integer(),
+    code_muni = col_character(),
+    source = col_character(),
+    uf_code = col_character(),
+    .default = col_double()
+  )
+) |>
+  filter(!is.na(code_muni), !(code_muni %in% EXCLUDED_CODES)) |>
+  mutate(uf_code = str_pad(uf_code, 2, pad = "0")) |>
+  distinct(year, uf_code, state_icms_real_2025_brl)
+
+# Self-contained helper for High/Low median binning
+bin_hi_lo_s3 <- function(x, cutoff, lo_lbl, hi_lbl) {
+  case_when(
+    is.na(x) | is.na(cutoff) ~ NA_character_,
+    x >= cutoff ~ hi_lbl,
+    TRUE ~ lo_lbl
+  )
+}
+
+NEW_RHO_COLS <- c(
+  "state_icms_real_2025_brl", "state_icms_base_real_2025_brl", "icms_base_share",
+  "rho_uc_share_norm", "rho_uc_share_norm_w99", "rho_uc_share_norm_log1p",
+  "rho_uc_log1p", "rho_total_share_norm", "rho_muni_uc_share_norm",
+  "group4_pooled_icms_share"
+)
+
+# 2. Helper: compute share-normalized rho & share-based pooled 2x2 split on a Spec 3 panel
+update_spec3_rho <- function(fname, uc_col) {
+  fpath <- file.path(OUT_DIR, fname)
+  df <- read_csv(fpath, show_col_types = FALSE) |>
+    mutate(
+      code_muni = str_pad(as.character(code_muni), 7, pad = "0"),
+      uf_code = str_pad(as.character(uf_code), 2, pad = "0"),
+      year = as.integer(year),
+      icms_base_year = as.integer(icms_base_year)
+    ) |>
+    select(-any_of(NEW_RHO_COLS)) |>
+    left_join(state_icms_pool, by = c("year", "uf_code")) |>
+    left_join(
+      state_icms_pool |>
+        rename(icms_base_year = year, state_icms_base_real_2025_brl = state_icms_real_2025_brl),
+      by = c("icms_base_year", "uf_code")
+    ) |>
+    mutate(
+      icms_base_share = icms_base_real_2025_brl / state_icms_base_real_2025_brl,
+      rho_uc_share_norm = (icms_e_uc_real_2025_brl / state_icms_real_2025_brl) / icms_base_share,
+      rho_total_share_norm = (icms_e_total_real_2025_brl / state_icms_real_2025_brl) / icms_base_share,
+      rho_muni_uc_share_norm = rho_muni_uc * (state_icms_base_real_2025_brl / state_icms_real_2025_brl),
+      rho_uc_share_norm_w99 = pmin(rho_uc_share_norm, quantile(rho_uc_share_norm, 0.99, na.rm = TRUE)),
+      rho_uc_share_norm_log1p = log1p(rho_uc_share_norm),
+      rho_uc_log1p = log1p(rho_uc)
+    )
+
+  # Pooled 2x2 split using unique-municipality medians of baseline UC share & baseline ICMS share
+  muni_cross <- df |>
+    distinct(code_muni, uc_val = .data[[uc_col]], icms_base_share)
+
+  med_uc <- median(muni_cross$uc_val, na.rm = TRUE)
+  med_sh <- median(muni_cross$icms_base_share, na.rm = TRUE)
+
+  muni_grp <- muni_cross |>
+    mutate(
+      u_bin = bin_hi_lo_s3(uc_val, med_uc, "Low UC", "High UC"),
+      p_bin = bin_hi_lo_s3(icms_base_share, med_sh, "Low Prod", "High Prod"),
+      group4_pooled_icms_share = if_else(!is.na(u_bin) & !is.na(p_bin), paste(u_bin, "/", p_bin), NA_character_)
+    ) |>
+    select(code_muni, group4_pooled_icms_share)
+
+  df_out <- df |>
+    left_join(muni_grp, by = "code_muni") |>
+    arrange(uf, muni_id, year)
+
+  stopifnot(
+    sum(is.infinite(df_out$rho_uc_share_norm) | is.nan(df_out$rho_uc_share_norm)) == 0L,
+    sum(is.na(df_out$rho_uc_share_norm)) == 0L
+  )
+
+  write_csv(df_out, fpath)
+  df_out
+}
+
+# 3. Update all 4 Specification 3 CSVs (Full & Unchanged, All UCs & Municipal UCs)
+s3_all_full <- update_spec3_rho("spec3_iv_2sls_all_uc.csv",            "uc_all_base_share")
+s3_all_unch <- update_spec3_rho("spec3_iv_2sls_all_uc_unchanged.csv",  "uc_all_base_share")
+s3_mun_full <- update_spec3_rho("spec3_iv_2sls_muni_uc.csv",           "uc_muni_base_share")
+s3_mun_unch <- update_spec3_rho("spec3_iv_2sls_muni_uc_unchanged.csv", "uc_muni_base_share")
+
+# 4. Print 6-state audit for All UCs (Full & Unchanged) and RJ Municipal UCs
+audit_s3_norm <- function(df, label) {
+  cat(paste0("\n=== ", label, " ===\n"))
+  df |>
+    group_by(uf) |>
+    summarise(
+      munis = n_distinct(code_muni),
+      rows = n(),
+      mean_rho_sh = round(mean(rho_uc_share_norm, na.rm = TRUE), 3),
+      p99_rho_sh = round(quantile(rho_uc_share_norm, 0.99, na.rm = TRUE), 2),
+      cor_z_km2 = round(cor(z_uc_all_km2, rho_uc_share_norm, use = "complete.obs"), 3),
+      cor_z_sh = round(cor(z_uc_all_share, rho_uc_share_norm, use = "complete.obs"), 3),
+      cor_z_sh_log = round(cor(z_uc_all_share, rho_uc_share_norm_log1p, use = "complete.obs"), 3),
+      .groups = "drop"
+    ) |>
+    print(width = Inf)
+}
+
+audit_s3_norm(s3_all_full, "SPEC 3A FULL: SHARE-NORMALIZED RHO AUDIT")
+audit_s3_norm(s3_all_unch, "SPEC 3A UNCHANGED (1980-2025): SHARE-NORMALIZED RHO AUDIT")
+
+cat("\n=== SPEC 3B RJ-ONLY (MUNICIPAL UC PAYOUT: rho_muni_uc_share_norm) ===\n")
+bind_rows(
+  s3_mun_full |> filter(uf == "RJ") |> mutate(sample = "Full"),
+  s3_mun_unch |> filter(uf == "RJ") |> mutate(sample = "Unchanged")
+) |>
+  group_by(sample) |>
+  summarise(
+    munis = n_distinct(code_muni),
+    rows = n(),
+    cor_z_muni_km2 = round(cor(z_uc_muni_km2, rho_muni_uc_share_norm, use = "complete.obs"), 3),
+    cor_z_muni_sh = round(cor(z_uc_muni_share, rho_muni_uc_share_norm, use = "complete.obs"), 3),
+    .groups = "drop"
+  ) |>
+  print(width = Inf)
+```
+
+#### Statutory Category-Weighted Shift-Share Instrument ($Z_{i,t}^{\text{weighted}}$) & 1991 Border-Stability Companion Panel
+
+**Overview:**
+
+1. Load the cleaned 2025 municipal polygons (`br_municipalities_2025_epsg4326.gpkg`) for the 6 Specification 3 states (`PE, MG, RJ, PR, RS, MS`) and the cached MMA CNUC Conservation Units (`cnuc_ucs_202503.gpkg`), applying each state's statutory Conservation Factors (`RS = 1.00` for all categories; `MG APA = 0.05`; `PR, PE, MS, RJ APA = 0.10`; Strict Protection units = `1.00`; other Sustainable Use / RPPNs = `0.50`) alongside a non-APA robustness series (`APA = 0.00`).
+2. Construct the leave-neighborhood-out statutory-weighted shift-share instrument (`z_uc_weighted_share`) and non-APA robustness instrument (`z_uc_noapa_share`) on the full 2025 6-state Queen contiguity mesh at lag $t - 2$.
+3. Attach `uc_weighted_base_share`, `z_uc_weighted_share`, and `z_uc_noapa_share` to `spec3_iv_2sls_all_uc.csv` (Full) and `spec3_iv_2sls_all_uc_unchanged.csv` (`unchanged_1980_2025 == 1`), and export `spec3_iv_2sls_all_uc_unchanged1991.csv` (`unchanged_1991_2025 == 1`, matching Spec 3's 1991+ fiscal baseline/transfer window) with winsorization and unique-municipality 2x2 medians recomputed strictly on the 1991–2025 border-unchanged sample.
+4. Run and print reproducible first-stage $F$-statistic diagnostics across all three standard error specifications (`HC1`, municipality-clustered `code_muni`, and two-way `code_muni + state_year`), comparing unweighted vs. weighted instruments, Full vs. Unchanged (1991 & 1980) samples, winsorized and `log1p` $\rho$ specifications, and lagged undeveloped-land controls.
+
+```{r}
+#| label: harm-spec3-weighted-iv
+
+# 1. Load 6-state municipal polygons and cached MMA CNUC polygons (no API calls)
+RAW6_UF_CODES <- c("26", "31", "33", "41", "43", "50")
+
+muni_6 <- terra::vect(file.path(CLEAN_DIR, "br_municipalities_2025_epsg4326.gpkg"))
+muni_6$code_muni <- sprintf("%07d", as.integer(muni_6$code_muni))
+muni_6 <- muni_6[
+  substr(muni_6$code_muni, 1L, 2L) %in% RAW6_UF_CODES & !(muni_6$code_muni %in% EXCLUDED_CODES),
+  c("code_muni", "muni_area_km2")
+]
+
+cnuc_v <- terra::vect("data/raw/protected_areas/cnuc_ucs_202503.gpkg") |>
+  terra::project("EPSG:4326") |>
+  terra::makeValid()
+names(cnuc_v) <- tolower(names(cnuc_v))
+
+yr_col  <- intersect(c("cria_ano", "ano_cria", "ano_criacao", "creation_year"), names(cnuc_v))[1]
+cat_col <- intersect(c("categoria", "category", "cat_manejo", "grupo"), names(cnuc_v))[1]
+
+cnuc_sub <- cnuc_v[seq_len(nrow(cnuc_v)), c(yr_col, cat_col)]
+names(cnuc_sub) <- c("yr_raw", "cat_raw")
+cnuc_sub$creation_year <- as.integer(str_extract(as.character(cnuc_sub$yr_raw), "\\d{4}"))
+cnuc_sub <- terra::subset(cnuc_sub, !is.na(cnuc_sub$creation_year))
+
+# 2. Intersect with 6-state municipalities and apply statutory Conservation Factors
+int6 <- terra::intersect(muni_6, cnuc_sub)
+int6$seg_km2 <- terra::expanse(int6, unit = "km")
+
+int_df <- as_tibble(int6) |>
+  mutate(
+    uf_code   = substr(code_muni, 1L, 2L),
+    cat_up    = toupper(as.character(cat_raw)),
+    is_apa    = str_detect(cat_up, "PROTE.+AMBIENTAL|\\bAPA\\b"),
+    is_strict = str_detect(cat_up, "PARQUE|BIOL|ESTA.+ECOL|MONUMENTO|REF.+GIO"),
+    fc_weight = case_when(
+      uf_code == "43"          ~ 1.00,  # RS: flat 3x weight across all PA categories
+      is_apa & uf_code == "31" ~ 0.05,  # MG: APA Conservation Factor (0.025–0.10)
+      is_apa                   ~ 0.10,  # PR, PE, MS, RJ: APA Conservation Factor (~0.10)
+      is_strict                ~ 1.00,  # Strict Protection (Proteção Integral)
+      TRUE                     ~ 0.50   # Other Sustainable Use & RPPNs
+    ),
+    yr_eff      = pmax(creation_year, 1985L),
+    w_share     = (seg_km2 * fc_weight) / muni_area_km2,
+    noapa_share = if_else(is_apa, 0.0, seg_km2 / muni_area_km2)
+  )
+
+# Build cumulative 1985–2024 category-weighted UC share panel on the full 6-state mesh
+muni_6_tbl <- as_tibble(muni_6) |>
+  select(code_muni) |>
+  mutate(uf_code = substr(code_muni, 1L, 2L))
+
+additions <- int_df |>
+  filter(yr_eff <= 2024L) |>
+  group_by(code_muni, year = yr_eff) |>
+  summarise(add_w = sum(w_share), add_noapa = sum(noapa_share), .groups = "drop")
+
+w_panel <- tidyr::crossing(code_muni = muni_6_tbl$code_muni, year = 1985L:2024L) |>
+  left_join(additions, by = c("code_muni", "year")) |>
+  mutate(add_w = replace_na(add_w, 0.0), add_noapa = replace_na(add_noapa, 0.0)) |>
+  arrange(code_muni, year) |>
+  group_by(code_muni) |>
+  mutate(
+    c_w     = pmin(cumsum(add_w), 1.0),
+    c_noapa = pmin(cumsum(add_noapa), 1.0)
+  ) |>
+  ungroup() |>
+  mutate(uf_code = substr(code_muni, 1L, 2L))
+
+# 3. Compute leave-neighborhood-out weighted shift-share instruments at lag t - 2
+adj6 <- read_csv(
+  file.path(CLEAN_DIR, "br_muni_contiguity_queen.csv"),
+  col_types = cols(
+    code_muni = col_character(),
+    neighbor_code_muni = col_character(),
+    is_self = col_integer(),
+    same_state = col_integer()
+  )
+) |>
+  mutate(
+    code_muni = str_pad(code_muni, 7, pad = "0"),
+    neighbor_code_muni = str_pad(neighbor_code_muni, 7, pad = "0")
+  ) |>
+  filter(
+    same_state == 1L,
+    code_muni %in% muni_6_tbl$code_muni,
+    neighbor_code_muni %in% muni_6_tbl$code_muni
+  )
+
+st_w <- w_panel |>
+  group_by(uf_code, year) |>
+  summarise(st_w = sum(c_w), st_noapa = sum(c_noapa), .groups = "drop") |>
+  mutate(target_year = year + 2L) |>
+  select(-year)
+
+nb_w <- adj6 |>
+  select(code_muni, neighbor_code_muni) |>
+  left_join(
+    w_panel |> select(year, neighbor_code_muni = code_muni, c_w, c_noapa),
+    by = "neighbor_code_muni",
+    relationship = "many-to-many"
+  ) |>
+  group_by(code_muni, year) |>
+  summarise(nb_w = sum(c_w), nb_noapa = sum(c_noapa), .groups = "drop") |>
+  mutate(target_year = year + 2L) |>
+  select(-year)
+
+s3_full_raw <- read_csv(file.path(OUT_DIR, "spec3_iv_2sls_all_uc.csv"), show_col_types = FALSE) |>
+  mutate(
+    code_muni = str_pad(as.character(code_muni), 7, pad = "0"),
+    uf_code   = str_pad(as.character(uf_code), 2, pad = "0"),
+    year      = as.integer(year),
+    baseline_year = as.integer(baseline_year)
+  )
+
+base_w <- s3_full_raw |>
+  distinct(code_muni, baseline_year) |>
+  left_join(
+    w_panel |> select(code_muni, year, uc_weighted_base_share = c_w, uc_noapa_base_share = c_noapa),
+    by = c("code_muni", "baseline_year" = "year")
+  ) |>
+  select(code_muni, uc_weighted_base_share, uc_noapa_base_share)
+
+NEW_Z_COLS <- c("uc_weighted_base_share", "uc_noapa_base_share", "z_uc_weighted_share", "z_uc_noapa_share")
+
+attach_weighted_z <- function(df) {
+  df |>
+    select(-any_of(NEW_Z_COLS)) |>
+    left_join(base_w, by = "code_muni") |>
+    left_join(nb_w, by = c("code_muni", "year" = "target_year")) |>
+    left_join(st_w, by = c("uf_code", "year" = "target_year")) |>
+    mutate(
+      z_uc_weighted_share = if_else(
+        uc_weighted_base_share > 0,
+        uc_weighted_base_share / (uc_weighted_base_share + pmax(st_w - nb_w, 0.0)),
+        NA_real_
+      ),
+      z_uc_noapa_share = if_else(
+        uc_noapa_base_share > 0,
+        uc_noapa_base_share / (uc_noapa_base_share + pmax(st_noapa - nb_noapa, 0.0)),
+        NA_real_
+      )
+    ) |>
+    select(-nb_w, -nb_noapa, -st_w, -st_noapa)
+}
+
+# 4. Update Full & Unchanged (1980-2025) Spec 3 All-UC CSVs
+s3_full_upd <- attach_weighted_z(s3_full_raw) |> arrange(uf, muni_id, year)
+write_csv(s3_full_upd, file.path(OUT_DIR, "spec3_iv_2sls_all_uc.csv"))
+
+s3_unch80_upd <- read_csv(file.path(OUT_DIR, "spec3_iv_2sls_all_uc_unchanged.csv"), show_col_types = FALSE) |>
+  mutate(
+    code_muni = str_pad(as.character(code_muni), 7, pad = "0"),
+    uf_code   = str_pad(as.character(uf_code), 2, pad = "0"),
+    year      = as.integer(year)
+  ) |>
+  attach_weighted_z() |>
+  arrange(uf, muni_id, year)
+write_csv(s3_unch80_upd, file.path(OUT_DIR, "spec3_iv_2sls_all_uc_unchanged.csv"))
+
+# 5. Export Unchanged 1991–2025 Spec 3 All-UC Companion Panel (recomputing 2x2 medians & winsorization)
+bin_hi_lo_w <- function(x, cutoff, lo_lbl, hi_lbl) {
+  case_when(is.na(x) | is.na(cutoff) ~ NA_character_, x >= cutoff ~ hi_lbl, TRUE ~ lo_lbl)
+}
+
+s3_unch91_base <- s3_full_upd |> filter(unchanged_1991_2025 == 1L)
+
+muni_cross_91 <- s3_unch91_base |>
+  distinct(code_muni, uf, uc_all_base_share, icms_base_real_2025_brl, icms_base_share, gdp_base_real_2025_brl)
+
+med_uc_p   <- median(muni_cross_91$uc_all_base_share, na.rm = TRUE)
+med_ic_p   <- median(muni_cross_91$icms_base_real_2025_brl, na.rm = TRUE)
+med_sh_p   <- median(muni_cross_91$icms_base_share, na.rm = TRUE)
+med_gdp_p  <- median(muni_cross_91$gdp_base_real_2025_brl, na.rm = TRUE)
+
+st_meds_91 <- muni_cross_91 |>
+  group_by(uf) |>
+  summarise(
+    med_uc_s  = median(uc_all_base_share, na.rm = TRUE),
+    med_ic_s  = median(icms_base_real_2025_brl, na.rm = TRUE),
+    med_gdp_s = median(gdp_base_real_2025_brl, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+grps_91 <- muni_cross_91 |>
+  left_join(st_meds_91, by = "uf") |>
+  mutate(
+    uc_p  = bin_hi_lo_w(uc_all_base_share, med_uc_p, "Low UC", "High UC"),
+    ic_p  = bin_hi_lo_w(icms_base_real_2025_brl, med_ic_p, "Low Prod", "High Prod"),
+    sh_p  = bin_hi_lo_w(icms_base_share, med_sh_p, "Low Prod", "High Prod"),
+    gd_p  = bin_hi_lo_w(gdp_base_real_2025_brl, med_gdp_p, "Low Prod", "High Prod"),
+    uc_s  = bin_hi_lo_w(uc_all_base_share, med_uc_s, "Low UC", "High UC"),
+    ic_s  = bin_hi_lo_w(icms_base_real_2025_brl, med_ic_s, "Low Prod", "High Prod"),
+    gd_s  = bin_hi_lo_w(gdp_base_real_2025_brl, med_gdp_s, "Low Prod", "High Prod"),
+    group4_pooled_icms       = if_else(!is.na(uc_p) & !is.na(ic_p), paste(uc_p, "/", ic_p), NA_character_),
+    group4_pooled_icms_share = if_else(!is.na(uc_p) & !is.na(sh_p), paste(uc_p, "/", sh_p), NA_character_),
+    group4_within_state_icms = if_else(!is.na(uc_s) & !is.na(ic_s), paste(uc_s, "/", ic_s), NA_character_),
+    group4_pooled_gdp        = if_else(!is.na(uc_p) & !is.na(gd_p), paste(uc_p, "/", gd_p), NA_character_),
+    group4_within_state_gdp  = if_else(!is.na(uc_s) & !is.na(gd_s), paste(uc_s, "/", gd_s), NA_character_)
+  ) |>
+  select(
+    code_muni, group4_pooled_icms, group4_pooled_icms_share,
+    group4_within_state_icms, group4_pooled_gdp, group4_within_state_gdp
+  )
+
+s3_unch91_upd <- s3_unch91_base |>
+  select(-any_of(c(
+    "group4_pooled_icms", "group4_pooled_icms_share",
+    "group4_within_state_icms", "group4_pooled_gdp", "group4_within_state_gdp"
+  ))) |>
+  left_join(grps_91, by = "code_muni") |>
+  mutate(
+    rho_uc_w99            = pmin(rho_uc, quantile(rho_uc, 0.99, na.rm = TRUE)),
+    rho_uc_share_norm_w99 = pmin(rho_uc_share_norm, quantile(rho_uc_share_norm, 0.99, na.rm = TRUE))
+  ) |>
+  arrange(uf, muni_id, year)
+
+out_unch91 <- file.path(OUT_DIR, "spec3_iv_2sls_all_uc_unchanged1991.csv")
+write_csv(s3_unch91_upd, out_unch91)
+
+cat(
+  "Updated Spec 3 Full (rows =", nrow(s3_full_upd), "), Unchanged 1980 (rows =", nrow(s3_unch80_upd),
+  "), & Saved Unchanged 1991:", out_unch91, "(rows =", nrow(s3_unch91_upd),
+  "| munis =", n_distinct(s3_unch91_upd$code_muni), ")\n"
+)
+
+# 6. Reproducible First-Stage Diagnostics (all 3 SE types + lagged undeveloped land controls)
+run_fs_diag <- function(df, y_col, z_col, controls = FALSE, fe_str = "code_muni + biome_year") {
+  rhs <- if (controls) paste0(z_col, " + u_unprotected_lag1_share + u_protected_lag1_share") else z_col
+  d <- df |> filter(!is.na(.data[[y_col]]), !is.na(.data[[z_col]]))
+  m <- fixest::feols(as.formula(paste0(y_col, " ~ ", rhs, " | ", fe_str)), data = d, notes = FALSE)
+  c_hc1  <- fixest::coeftable(summary(m, vcov = "HC1"))
+  c_muni <- fixest::coeftable(summary(m, vcov = ~code_muni))
+  c_2way <- fixest::coeftable(summary(m, vcov = ~code_muni + state_year))
+  tibble(
+    n_obs  = stats::nobs(m),
+    munis  = n_distinct(d$code_muni),
+    slope  = round(c_muni[z_col, "Estimate"], 3),
+    F_hc1  = round(c_hc1[z_col, "t value"]^2, 1),
+    F_muni = round(c_muni[z_col, "t value"]^2, 1),
+    F_2way = round(c_2way[z_col, "t value"]^2, 1)
+  )
+}
+
+cat("\n=== FIRST-STAGE REPRODUCIBILITY AUDIT (code_muni + biome_year FE) ===\n")
+tribble(
+  ~sample,          ~spec,                                   ~y,                        ~z,                    ~ctrl,
+  "Full",           "Unweighted: rho_sh ~ z_uc_all_share",   "rho_uc_share_norm",       "z_uc_all_share",      FALSE,
+  "Full",           "Weighted:   rho_sh ~ z_weighted",       "rho_uc_share_norm",       "z_uc_weighted_share", FALSE,
+  "Full",           "Weighted:   rho_w99 ~ z_weighted + U",  "rho_uc_share_norm_w99",   "z_uc_weighted_share", TRUE,
+  "Full",           "Weighted:   log1p ~ z_weighted + U",    "rho_uc_share_norm_log1p", "z_uc_weighted_share", TRUE,
+  "Full",           "No-APA:     rho_sh ~ z_noapa + U",      "rho_uc_share_norm",       "z_uc_noapa_share",    TRUE,
+  "Unchanged_1991", "Weighted:   rho_sh ~ z_weighted",       "rho_uc_share_norm",       "z_uc_weighted_share", FALSE,
+  "Unchanged_1991", "Weighted:   rho_w99 ~ z_weighted + U",  "rho_uc_share_norm_w99",   "z_uc_weighted_share", TRUE,
+  "Unchanged_1991", "Weighted:   log1p ~ z_weighted + U",    "rho_uc_share_norm_log1p", "z_uc_weighted_share", TRUE,
+  "Unchanged_1991", "No-APA:     rho_sh ~ z_noapa + U",      "rho_uc_share_norm",       "z_uc_noapa_share",    TRUE,
+  "Unchanged_1980", "Weighted:   rho_w99 ~ z_weighted + U",  "rho_uc_share_norm_w99",   "z_uc_weighted_share", TRUE
+) |>
+  pmap_dfr(\(sample, spec, y, z, ctrl) {
+    d <- switch(sample, Full = s3_full_upd, Unchanged_1991 = s3_unch91_upd, Unchanged_1980 = s3_unch80_upd)
+    bind_cols(tibble(sample = sample, spec = spec), run_fs_diag(d, y, z, controls = ctrl))
+  }) |>
+  print(width = Inf)
+```
+
+#### Protected Area Coverage Breakdown (Category, Tier, & Sphere) & State-Year FE Robustness Audit
+
+**Overview:**
+
+1. Intersect the cleaned 2025 municipal polygons (`br_municipalities_2025_epsg4326.gpkg`) for the 6 Specification 3 states (`PE, MG, RJ, PR, RS, MS`) with cached MMA CNUC polygons (`cnuc_ucs_202503.gpkg`), classifying every unit by SNUC protection tier (`Strict Protection`, `Sustainable Use (non-APA / RPPN)`, `APA`), governance sphere (`Federal`, `Estadual`, `Municipal`), individual SNUC category, and creation era (`Pre-1992`, `1992–2008`, `2009–2024`).
+2. Compute and print reproducible tables of raw and statutory-weighted protected area shares by tier, sphere, and category—documenting both the 63%–83% APA share (motivating statutory category weighting in `z_uc_weighted_share`) and the 1.0%–2.8% municipal-UC share in PR, MG, PE, and RS (explaining why standalone municipal-UC-only 2SLS is underpowered).
+3. Export `pa_coverage_by_tier_sphere_6states.csv` and `pa_coverage_by_category_era_6states.csv` to `data/analysis/` for direct use in summary tables and write-up.
+4. Print the `code_muni + state_year` FE first-stage diagnostic on `spec3_iv_2sls_all_uc.csv` and `spec3_iv_2sls_all_uc_unchanged1991.csv`, confirming strong first-stage power when state-by-year fixed effects absorb all state-wide governor enforcement and macro shocks.
+
+```{r}
+#| label: harm-pa-coverage-breakdown
+
+# 1. Load 6-state municipal polygons and cached MMA CNUC polygons (no API calls)
+RAW6_UF_CODES <- c("26", "31", "33", "41", "43", "50")
+UF_LOOKUP <- c("26" = "PE", "31" = "MG", "33" = "RJ", "41" = "PR", "43" = "RS", "50" = "MS")
+
+muni_6 <- terra::vect(file.path(CLEAN_DIR, "br_municipalities_2025_epsg4326.gpkg"))
+muni_6$code_muni <- sprintf("%07d", as.integer(muni_6$code_muni))
+muni_6 <- muni_6[
+  substr(muni_6$code_muni, 1L, 2L) %in% RAW6_UF_CODES & !(muni_6$code_muni %in% EXCLUDED_CODES),
+  c("code_muni", "muni_area_km2")
+]
+
+cnuc_v <- terra::vect("data/raw/protected_areas/cnuc_ucs_202503.gpkg") |>
+  terra::project("EPSG:4326") |>
+  terra::makeValid()
+names(cnuc_v) <- tolower(names(cnuc_v))
+
+yr_col  <- intersect(c("cria_ano", "ano_cria", "ano_criacao", "creation_year"), names(cnuc_v))[1]
+cat_col <- intersect(c("categoria", "category", "cat_manejo", "grupo"), names(cnuc_v))[1]
+sph_col <- intersect(c("esfera", "esfera_adm", "sphere"), names(cnuc_v))[1]
+
+cnuc_sub <- cnuc_v[seq_len(nrow(cnuc_v)), c(yr_col, cat_col, sph_col)]
+names(cnuc_sub) <- c("yr_raw", "cat_raw", "sph_raw")
+cnuc_sub$creation_year <- as.integer(str_extract(as.character(cnuc_sub$yr_raw), "\\d{4}"))
+cnuc_sub <- terra::subset(cnuc_sub, !is.na(cnuc_sub$creation_year) & cnuc_sub$creation_year <= 2024L)
+
+int6 <- terra::intersect(muni_6, cnuc_sub)
+int6$seg_km2 <- terra::expanse(int6, unit = "km")
+
+pa_df <- as_tibble(int6) |>
+  mutate(
+    uf_code   = substr(code_muni, 1L, 2L),
+    uf        = unname(UF_LOOKUP[uf_code]),
+    cat_up    = toupper(as.character(cat_raw)),
+    sph_up    = toupper(as.character(sph_raw)),
+    is_apa    = str_detect(cat_up, "PROTE.+AMBIENTAL|\\bAPA\\b"),
+    is_strict = str_detect(cat_up, "PARQUE|BIOL|ESTA.+ECOL|MONUMENTO|REF.+GIO"),
+    pa_tier   = case_when(
+      is_apa    ~ "APA (Sustainable Use)",
+      is_strict ~ "Strict Protection",
+      TRUE      ~ "Other Sustainable Use / RPPN"
+    ),
+    pa_sphere = case_when(
+      str_detect(sph_up, "FEDER")   ~ "Federal",
+      str_detect(sph_up, "ESTAD")   ~ "State",
+      str_detect(sph_up, "MUNICIP") ~ "Municipal",
+      TRUE                          ~ "Other/Unknown"
+    ),
+    creation_era = case_when(
+      creation_year < 1992L  ~ "Pre-1992",
+      creation_year <= 2008L ~ "1992-2008",
+      TRUE                   ~ "2009-2024"
+    ),
+    fc_weight = case_when(
+      uf_code == "43"          ~ 1.00,
+      is_apa & uf_code == "31" ~ 0.05,
+      is_apa                   ~ 0.10,
+      is_strict                ~ 1.00,
+      TRUE                     ~ 0.50
+    ),
+    w_km2 = seg_km2 * fc_weight
+  )
+
+# 2. Table A: Coverage by SNUC Protection Tier & State (2024 cumulative)
+tier_by_state <- pa_df |>
+  group_by(uf, pa_tier) |>
+  summarise(
+    raw_km2 = round(sum(seg_km2), 1),
+    w_km2   = round(sum(w_km2), 1),
+    .groups = "drop"
+  ) |>
+  group_by(uf) |>
+  mutate(
+    raw_pct = round(100 * raw_km2 / sum(raw_km2), 1),
+    w_pct   = round(100 * w_km2   / sum(w_km2),   1)
+  ) |>
+  ungroup() |>
+  arrange(uf, desc(raw_km2))
+
+# 3. Table B: Coverage by Governance Sphere & State (2024 cumulative)
+sphere_by_state <- pa_df |>
+  group_by(uf, pa_sphere) |>
+  summarise(
+    raw_km2     = round(sum(seg_km2), 1),
+    w_km2       = round(sum(w_km2), 1),
+    apa_pct_in_sphere = round(100 * sum(seg_km2[is_apa]) / pmax(sum(seg_km2), 1e-9), 1),
+    .groups = "drop"
+  ) |>
+  group_by(uf) |>
+  mutate(
+    raw_pct = round(100 * raw_km2 / sum(raw_km2), 1),
+    w_pct   = round(100 * w_km2   / sum(w_km2),   1)
+  ) |>
+  ungroup() |>
+  arrange(uf, pa_sphere)
+
+# Export combined tier + sphere summary CSV
+out_tier_sph <- file.path(OUT_DIR, "pa_coverage_by_tier_sphere_6states.csv")
+bind_rows(
+  tier_by_state   |> mutate(breakdown = "protection_tier") |> rename(group = pa_tier),
+  sphere_by_state |> mutate(breakdown = "governance_sphere") |> rename(group = pa_sphere)
+) |>
+  select(breakdown, uf, group, raw_km2, raw_pct, w_km2, w_pct, apa_pct_in_sphere) |>
+  write_csv(out_tier_sph)
+
+# 4. Table C: Coverage by Individual SNUC Category & Creation Era (6-state pooled)
+cat_by_era <- pa_df |>
+  group_by(category = as.character(cat_raw), pa_tier, creation_era) |>
+  summarise(raw_km2 = round(sum(seg_km2), 1), .groups = "drop") |>
+  pivot_wider(names_from = creation_era, values_from = raw_km2, values_fill = 0.0) |>
+  mutate(
+    total_km2 = round(`Pre-1992` + `1992-2008` + `2009-2024`, 1),
+    share_pct = round(100 * total_km2 / sum(total_km2), 1)
+  ) |>
+  arrange(desc(total_km2))
+
+out_cat_era <- file.path(OUT_DIR, "pa_coverage_by_category_era_6states.csv")
+write_csv(cat_by_era, out_cat_era)
+
+cat("Saved:", out_tier_sph, "\n")
+cat("Saved:", out_cat_era, "\n\n")
+
+cat("=== 1. CNUC COVERAGE BY PROTECTION TIER & STATE (6 CORE STATES, 2024) ===\n")
+print(tier_by_state, n = 20, width = Inf)
+
+cat("\n=== 2. CNUC COVERAGE BY GOVERNANCE SPHERE & STATE (6 CORE STATES, 2024) ===\n")
+print(sphere_by_state, n = 20, width = Inf)
+
+cat("\n=== 3. CNUC COVERAGE BY SNUC CATEGORY & CREATION ERA (6 CORE STATES POOLED, KM2) ===\n")
+print(cat_by_era, n = 20, width = Inf)
+
+# 5. State-by-Year FE First-Stage Robustness Check (absorbs all state-wide governor/macro shocks)
+s3_f <- read_csv(file.path(OUT_DIR, "spec3_iv_2sls_all_uc.csv"), show_col_types = FALSE, guess_max = Inf)
+s3_u <- read_csv(file.path(OUT_DIR, "spec3_iv_2sls_all_uc_unchanged1991.csv"), show_col_types = FALSE, guess_max = Inf)
+
+cat("\n=== 4. FIRST-STAGE ROBUSTNESS WITH STATE-BY-YEAR FE (code_muni + state_year) ===\n")
+tribble(
+  ~sample,          ~y_col,
+  "Full",           "rho_uc_share_norm_w99",
+  "Full",           "rho_uc_share_norm_log1p",
+  "Unchanged_1991", "rho_uc_share_norm_w99",
+  "Unchanged_1991", "rho_uc_share_norm_log1p"
+) |>
+  pmap_dfr(\(sample, y_col) {
+    d <- if (sample == "Full") s3_f else s3_u
+    m <- fixest::feols(
+      as.formula(paste0(y_col, " ~ z_uc_weighted_share + u_unprotected_lag1_share + u_protected_lag1_share | code_muni + state_year")),
+      data = d,
+      notes = FALSE
+    )
+    c_hc1  <- fixest::coeftable(summary(m, vcov = "HC1"))
+    c_muni <- fixest::coeftable(summary(m, vcov = ~code_muni))
+    c_2way <- fixest::coeftable(summary(m, vcov = ~code_muni + state_year))
+    tibble(
+      sample = sample,
+      y_var  = y_col,
+      n_obs  = stats::nobs(m),
+      slope  = round(c_muni["z_uc_weighted_share", "Estimate"], 3),
+      F_hc1  = round(c_hc1["z_uc_weighted_share", "t value"]^2, 1),
+      F_muni = round(c_muni["z_uc_weighted_share", "t value"]^2, 1),
+      F_2way = round(c_2way["z_uc_weighted_share", "t value"]^2, 1)
+    )
+  }) |>
+  print(width = Inf)
+```
+
+---
+
+## Final Harmonization Manifest & Integrity Verification
+
+**Overview:**
+
+1. Verify every active harmonized CSV in `data/analysis/`—including all full-sample panels, `unchanged_1980_2025` DiD/2SLS companions, the `unchanged_1991_2025` Specification 3 companion, and the two protected-area coverage breakdown tables—exists, is non-empty, contains zero duplicate panel keys, and contains zero `Inf` or `NaN` values in numeric columns.
+2. Print a unified manifest table summarizing file paths, row/column dimensions, and file sizes in MB ready for Notebooks 4–6 (Summary Statistics & Econometric Estimation).
+
+```{r}
+#| label: harm-final-audit
+
+manifest_specs <- tribble(
+  ~file,                                            ~key_cols,
+  "state_institutional_classification.csv",         c("uf_code"),
+  "icms_e_harmonized_6states_1997_2024.csv",        c("code_muni", "year"),
+  "master_muni_year_panel_1986_2024.csv",           c("code_muni", "year"),
+  "spec1_did_no_uc_main_6states.csv",               c("code_muni", "year"),
+  "spec1_did_no_uc_main_6states_unchanged.csv",     c("code_muni", "year"),
+  "spec1_did_no_uc_placebo_ce.csv",                 c("code_muni", "year"),
+  "spec1_did_no_uc_placebo_ce_unchanged.csv",       c("code_muni", "year"),
+  "spec2_did_with_uc_main_6states.csv",             c("code_muni", "year"),
+  "spec2_did_with_uc_main_6states_unchanged.csv",   c("code_muni", "year"),
+  "spec2_did_with_uc_placebo_ce.csv",               c("code_muni", "year"),
+  "spec2_did_with_uc_placebo_ce_unchanged.csv",     c("code_muni", "year"),
+  "spec2_did_state_by_state_grouped.csv",           c("focal_state", "code_muni", "year"),
+  "spec2_did_state_by_state_grouped_unchanged.csv", c("focal_state", "code_muni", "year"),
+  "spec3_iv_2sls_all_uc.csv",                       c("code_muni", "year"),
+  "spec3_iv_2sls_all_uc_unchanged.csv",             c("code_muni", "year"),
+  "spec3_iv_2sls_all_uc_unchanged1991.csv",         c("code_muni", "year"),
+  "pa_coverage_by_tier_sphere_6states.csv",         c("breakdown", "uf", "group"),
+  "pa_coverage_by_category_era_6states.csv",        c("category")
+)
+
+manifest_audit <- pmap_dfr(manifest_specs, function(file, key_cols) {
+  fpath <- file.path(OUT_DIR, file)
+  stopifnot(file.exists(fpath))
+  df <- read_csv(fpath, show_col_types = FALSE, guess_max = Inf)
+
+  # Confirm AM and RR never appear in any analysis panel
+  if (file != "state_institutional_classification.csv" && "uf" %in% names(df)) {
+    stopifnot(!any(df$uf %in% c("AM", "RR")))
+  }
+
+  n_dup <- nrow(df) - nrow(distinct(df, across(all_of(key_cols))))
+  num_cols <- select(df, where(is.numeric))
+  n_nonfinite <- sum(vapply(num_cols, function(x) sum(is.infinite(x) | is.nan(x)), integer(1)))
+
+  stopifnot(n_dup == 0L, n_nonfinite == 0L)
+
+  tibble(
+    file = file,
+    rows = nrow(df),
+    cols = ncol(df),
+    size_mb = round(file.info(fpath)$size / 1e6, 2),
+    dup_keys = n_dup,
+    nonfinite = n_nonfinite
+  )
+})
+
+cat("=== FINAL HARMONIZATION MANIFEST (data/analysis/) ===\n")
+print(manifest_audit, n = nrow(manifest_audit), width = Inf)
+```

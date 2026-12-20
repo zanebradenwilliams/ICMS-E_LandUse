@@ -1,0 +1,2124 @@
+---
+title: "2. National & Geospatial Data Cleaning"
+author: "Zane Williams"
+format: html
+execute:
+  eval: false
+---
+
+# 2. National & Geospatial Data Cleaning
+
+All data acquisition and cleaning for national-level municipal covariates, fiscal transfers, protected-area stocks, spatial contiguity matrices, and MapBiomas land use transitions take place in this Quarto document. All outputs are standardized to a common municipality-year panel keyed by official 7-digit IBGE municipality codes (`code_muni`) so they merge cleanly with the state ICMS-E panels produced in `1. State Data Cleaning`.
+
+Data sources were verified for institutional alignment and temporal coverage, and assembled into a reproducible pipeline with AI assistance from Gemini 4 Neon.
+
+**Reproducibility note:** All download chunks default to `FORCE_DOWNLOAD = False` (and `FORCE_REEXTRACT = False` for MapBiomas) so previously downloaded raw files and checkpoints are reused without redundant API, BigQuery, or Earth Engine calls. Please ensure: (1) the project's Python virtual environment (`.venv`) is active, (2) a Google Cloud project ID with BigQuery enabled is set in `GCP_PROJECT_ID` (defaults to `"econ526"`) for Base dos Dados queries, and (3) the Google Earth Engine API is enabled in `GCP_PROJECT_ID` (Contributor Tier on the standard endpoint) for the 15-state MapBiomas Collection 11 30m extraction.
+
+## Libraries & Environment Setup
+
+**Overview:**
+
+1. Load core R packages for tabular manipulation (`tidyverse`) and Brazilian geospatial/raster workflows (`terra`, `tidyterra`, `exactextractr`, `sf`, `geobr`).
+2. Bind `reticulate` to the project-local Python virtual environment (`.venv`) so all subsequent Python chunks execute reproducibly with the pinned package versions.
+
+```{r}
+#| label: setup-libraries
+
+# Core data manipulation, vector/raster geospatial, and exact extraction packages
+library(tidyverse)
+library(terra)
+library(tidyterra)
+library(exactextractr)
+library(sf)
+library(geobr)
+
+# Bind reticulate to the project-local Python virtual environment (Windows path)
+reticulate::use_python(
+  file.path(getwd(), ".venv", "Scripts", "python.exe"),
+  required = TRUE
+)
+```
+
+---
+
+## Policy Enactment & Institutional Metadata
+
+**Data Sources:**
+
+- **Droste, N., Lima, G. R., May, P. H., & Ring, I. (2017) & Brazilian State ICMS-E Legislation (1991–2024):**
+  - **License:** Brazilian state statutes and constitutional provisions are excluded from copyright protection under Article 8, IV of Brazil's Copyright Law (*Lei nº 9.610/1998*); institutional classification metadata compiled from academic literature with citation.
+  - **APA Citation:** Droste, N., Lima, G. R., May, P. H., & Ring, I. (2017). Municipal responses to ecological fiscal transfers in Brazil: A microeconometric panel data approach. *Environmental Policy and Governance*, *27*(4), 378–393. https://doi.org/10.1002/eet.1760
+
+#### Build State ICMS-E Institutional Metadata Table
+
+**Overview:**
+
+1. Define a deterministic state-level metadata table covering all 27 Brazilian federative units (UF) with `uf_code`, `uf`, `state_name`, `enact_year` (year of legal enactment per Droste et al., 2017, Table 1; `0` for never-treated states), and an `omitted` flag for units excluded from the main analysis.
+2. Derive `treated = (enact_year != 0)` and `baseline_year = enact_year - 2` for treated states.
+3. Export the table to `data/clean/icms_e_state_metadata.csv` and print a group-level count audit.
+
+```{python}
+#| label: meta-clean
+
+from pathlib import Path
+
+import pandas as pd
+
+# Configuration
+CLEAN_DIR = Path("data/clean")
+CLEAN_DIR.mkdir(parents=True, exist_ok=True)
+
+# 1. Define state-level ICMS-E legal enactment timing (Droste et al., 2017, Table 1) and exclusion flags
+# Notes:
+# - enact_year = 0 indicates never-treated states (PB passed first legislation in 2011, "not yet" enacted).
+# - treated is derived as (enact_year != 0).
+# - omitted = 1 for units excluded from the main analysis:
+#     * All treated states outside the 6-state ICMS-E data sample (MG, MS, PE, PR, RJ, RS)
+#     * Distrito Federal (DF), excluded as a control unit
+STATE_METADATA = [
+    # uf_code, uf, state_name, enact_year, omitted
+    ("11", "RO", "Rondônia",            2003, 1),
+    ("12", "AC", "Acre",                2010, 1),
+    ("13", "AM", "Amazonas",               0, 0),
+    ("14", "RR", "Roraima",                0, 0),
+    ("15", "PA", "Pará",                2014, 1),
+    ("16", "AP", "Amapá",               1998, 1),
+    ("17", "TO", "Tocantins",           2007, 1),
+    ("21", "MA", "Maranhão",               0, 0),
+    ("22", "PI", "Piauí",               2009, 1),
+    ("23", "CE", "Ceará",               2008, 1),
+    ("24", "RN", "Rio Grande do Norte",    0, 0),
+    ("25", "PB", "Paraíba",                0, 0),
+    ("26", "PE", "Pernambuco",          2001, 0),
+    ("27", "AL", "Alagoas",                0, 0),
+    ("28", "SE", "Sergipe",                0, 0),
+    ("29", "BA", "Bahia",                  0, 0),
+    ("31", "MG", "Minas Gerais",        1997, 0),
+    ("32", "ES", "Espírito Santo",         0, 0),
+    ("33", "RJ", "Rio de Janeiro",      2009, 0),
+    ("35", "SP", "São Paulo",           1994, 1),
+    ("41", "PR", "Paraná",              1992, 0),
+    ("42", "SC", "Santa Catarina",         0, 0),
+    ("43", "RS", "Rio Grande do Sul",   1998, 0),
+    ("50", "MS", "Mato Grosso do Sul",  2002, 0),
+    ("51", "MT", "Mato Grosso",         2002, 1),
+    ("52", "GO", "Goiás",               2012, 1),
+    ("53", "DF", "Distrito Federal",       0, 1),
+]
+
+meta_df = pd.DataFrame(
+    STATE_METADATA,
+    columns=["uf_code", "uf", "state_name", "enact_year", "omitted"],
+)
+meta_df["treated"] = (meta_df["enact_year"] != 0).astype(int)
+meta_df["baseline_year"] = (
+    meta_df["enact_year"].where(meta_df["treated"] == 1).sub(2).astype("Int64")
+)
+meta_df = meta_df[
+    ["uf_code", "uf", "state_name", "enact_year", "baseline_year", "treated", "omitted"]
+]
+
+# 2. Export and audit state classifications
+out_path = CLEAN_DIR / "icms_e_state_metadata.csv"
+meta_df.to_csv(out_path, index=False)
+
+n_inc_treated = ((meta_df["treated"] == 1) & (meta_df["omitted"] == 0)).sum()
+n_inc_control = ((meta_df["treated"] == 0) & (meta_df["omitted"] == 0)).sum()
+n_om_treated = ((meta_df["treated"] == 1) & (meta_df["omitted"] == 1)).sum()
+n_om_control = ((meta_df["treated"] == 0) & (meta_df["omitted"] == 1)).sum()
+
+print(f"Saved: {out_path} | shape={meta_df.shape}")
+print("\n=== STATE CLASSIFICATION AUDIT ===")
+print(f"  Total UFs:                 {len(meta_df)}")
+print(f"  Included treated (main):   {n_inc_treated}")
+print(f"  Included controls (main):  {n_inc_control}")
+print(f"  Omitted treated:           {n_om_treated}")
+print(f"  Omitted controls:          {n_om_control}")
+```
+
+---
+
+## Spatial Boundaries, Contiguity Matrix N(i), & Biomes
+
+**Data Sources:**
+
+- **Instituto Brasileiro de Geografia e Estatística (IBGE) — *Malha Municipal Digital* (2025) & *Biomas do Brasil* (2025), accessed via `geobr`:**
+  - **License:** Source IBGE cartographic datasets are public Brazilian government open data under the Access to Information Law (*Lei nº 12.527/2011*) and National Open Data Policy (*Decreto nº 8.777/2016*); the `geobr` R package is released under the MIT License.
+  - **APA Citation:** Pereira, R. H. M., & Gonçalves, C. N. (2024). *geobr: Download official spatial data sets of Brazil* [R package]. Instituto de Pesquisa Econômica Aplicada (IPEA) / Instituto Brasileiro de Geografia e Estatística (IBGE). https://ipeagit.github.io/geobr/
+
+#### Download & Clean Municipal Boundaries, Contiguity Pairs, and Biomes
+
+**Overview:**
+
+1. Download and cache official 2025 municipal polygons and 2025 biome polygons from IBGE via `geobr` into `data/raw/geospatial/`.
+2. Load both layers as `terra::SpatVector` objects, align them to MapBiomas *Transição*'s native CRS (**EPSG:4326**, WGS 84) so downstream `exactextractr` extractions require zero raster reprojection, repair geometries, and compute exact ellipsoidal municipal areas in km² via `terra::expanse()`.
+3. Intersect municipalities with biomes in `terra` to assign each municipality's primary biome (`biome_primary`, largest area share) for biome-by-year fixed effects, and save the cleaned `EPSG:4326` municipal polygons for fast reuse.
+4. Build the Queen contiguity adjacency table (`br_muni_contiguity_queen.csv`, including self-pairs and all bordering municipalities) using `terra::adjacent()` and row indexing, export all clean files, and print a coverage audit.
+
+```{r}
+#| label: geo-download-clean
+
+# Configuration
+RAW_DIR <- "data/raw/geospatial"
+CLEAN_DIR <- "data/clean"
+dir.create(RAW_DIR, recursive = TRUE, showWarnings = FALSE)
+dir.create(CLEAN_DIR, recursive = TRUE, showWarnings = FALSE)
+FORCE_DOWNLOAD <- FALSE
+TARGET_CRS <- "EPSG:4326" # Native CRS of MapBiomas Brazil 30m Transitions rasters
+
+muni_gpkg <- file.path(RAW_DIR, "br_municipalities_2025.gpkg")
+biome_gpkg <- file.path(RAW_DIR, "br_biomes_2025.gpkg")
+
+# 1. Download & cache IBGE 2025 municipalities and 2025 biomes via geobr
+if (!file.exists(muni_gpkg) || FORCE_DOWNLOAD) {
+  muni_sf <- geobr::read_municipality(year = 2025, simplified = FALSE, showProgress = FALSE)
+  terra::writeVector(terra::vect(muni_sf), muni_gpkg, overwrite = TRUE)
+}
+muni_v <- terra::vect(muni_gpkg)
+
+if (!file.exists(biome_gpkg) || FORCE_DOWNLOAD) {
+  biome_sf <- geobr::read_biomes(year = 2025, simplified = FALSE, showProgress = FALSE)
+  terra::writeVector(terra::vect(biome_sf), biome_gpkg, overwrite = TRUE)
+}
+biome_v <- terra::vect(biome_gpkg)
+
+# 2. Align to MapBiomas CRS (EPSG:4326), repair geometries, & compute exact ellipsoidal areas
+muni_v <- muni_v |>
+  terra::project(TARGET_CRS) |>
+  terra::makeValid() |>
+  tidyterra::mutate(
+    code_muni = sprintf("%07d", as.integer(code_muni)),
+    uf_code = substr(code_muni, 1, 2)
+  )
+muni_v$muni_area_km2 <- terra::expanse(muni_v, unit = "km")
+
+biome_v <- biome_v |>
+  tidyterra::filter(!is.na(name_biome), name_biome != "Sistema Costeiro") |>
+  terra::project(TARGET_CRS) |>
+  terra::makeValid() |>
+  tidyterra::select(code_biome, name_biome)
+
+# 3. Assign primary biome (largest ellipsoidal overlap) via terra::intersect()
+muni_biome_int <- terra::intersect(muni_v |> tidyterra::select(code_muni), biome_v)
+muni_biome_int$overlap_km2 <- terra::expanse(muni_biome_int, unit = "km")
+
+muni_biome_primary <- as_tibble(muni_biome_int) |>
+  group_by(code_muni) |>
+  slice_max(overlap_km2, n = 1, with_ties = FALSE) |>
+  ungroup() |>
+  select(code_muni, code_biome, biome_primary = name_biome)
+
+muni_master <- as_tibble(muni_v) |>
+  select(
+    code_muni,
+    municipality_ibge = name_muni,
+    uf_code,
+    uf = abbrev_state,
+    muni_area_km2
+  ) |>
+  left_join(muni_biome_primary, by = "code_muni") |>
+  arrange(code_muni)
+
+write_csv(muni_master, file.path(CLEAN_DIR, "br_municipalities_master.csv"))
+
+# Save cleaned EPSG:4326 municipal polygons for direct use with exactextractr
+muni_clean_v <- muni_v |>
+  tidyterra::select(code_muni, uf_code, muni_area_km2) |>
+  tidyterra::left_join(muni_biome_primary, by = "code_muni")
+terra::writeVector(
+  muni_clean_v,
+  file.path(CLEAN_DIR, "br_municipalities_2025_epsg4326.gpkg"),
+  overwrite = TRUE
+)
+
+# 4. Construct Queen contiguity neighbor list N(i) using terra::adjacent() & row indexing
+adj_mat <- terra::adjacent(muni_v, type = "queen", pairs = TRUE, symmetrical = FALSE)
+codes <- muni_v$code_muni
+
+self_pairs <- tibble(
+  code_muni = codes,
+  neighbor_code_muni = codes,
+  is_self = 1L
+)
+
+nbr_pairs <- tibble(
+  code_muni = codes[adj_mat[, 1]],
+  neighbor_code_muni = codes[adj_mat[, 2]],
+  is_self = 0L
+)
+
+edge_list <- bind_rows(self_pairs, nbr_pairs) |>
+  mutate(
+    same_state = as.integer(substr(code_muni, 1, 2) == substr(neighbor_code_muni, 1, 2))
+  ) |>
+  arrange(code_muni, neighbor_code_muni)
+
+write_csv(edge_list, file.path(CLEAN_DIR, "br_muni_contiguity_queen.csv"))
+
+# 5. Coverage & integrity audit
+n_islands <- sum(!(seq_len(nrow(muni_v)) %in% adj_mat[, 1]))
+cat("=== GEOSPATIAL & CONTIGUITY AUDIT ===\n")
+cat("CRS:", terra::crs(muni_v, describe = TRUE)$name, "(EPSG:4326)\n")
+cat("Total municipalities:", nrow(muni_master), "\n")
+cat("Missing primary biome:", sum(is.na(muni_master$biome_primary)), "\n")
+cat("Contiguity pairs (including self):", nrow(edge_list), "\n")
+cat("Island municipalities (0 borders):", n_islands, "\n")
+print(table(muni_master$biome_primary, useNA = "ifany"))
+```
+
+---
+
+## Inflation Deflator — IPCA (IBGE SIDRA)
+
+**Data Sources:**
+
+- **Instituto Brasileiro de Geografia e Estatística (IBGE) — *Sistema Nacional de Índices de Preços ao Consumidor (SNIPC): IPCA* (SIDRA Table 1737, Variable 2266):**
+  - **License:** Public Brazilian government open data under the Access to Information Law (*Lei nº 12.527/2011*) and National Open Data Policy (*Decreto nº 8.777/2016*); free public and academic reuse with attribution.
+  - **APA Citation:** Instituto Brasileiro de Geografia e Estatística. (1980–2025). *Índice Nacional de Preços ao Consumidor Amplo (IPCA) — Série histórica do número-índice (Tabela SIDRA 1737)* [Data set]. https://sidra.ibge.gov.br/tabela/1737
+
+#### Download & Clean Annual IPCA Deflator (1985–2025)
+
+**Overview:**
+
+1. Query the IBGE SIDRA REST API for Table 1737, Variable 2266 (monthly IPCA index number, base Dec 1993 = 100) and cache the raw JSON response in `data/raw/ipca/sidra_ipca_1737.json`.
+2. Parse monthly observations for 1985–2025, aggregate to annual mean index values, and compute the constant-2025 BRL multiplier (`deflator_to_2025 = ipca_2025 / ipca_year`).
+3. Export to `data/clean/br_ipca_annual_1985_2025.csv` and print a benchmark-year audit.
+
+```{python}
+#| label: ipca-download-clean
+
+import json
+from pathlib import Path
+
+import pandas as pd
+import requests
+
+# Configuration
+RAW_DIR = Path("data/raw/ipca")
+CLEAN_DIR = Path("data/clean")
+RAW_DIR.mkdir(parents=True, exist_ok=True)
+CLEAN_DIR.mkdir(parents=True, exist_ok=True)
+FORCE_DOWNLOAD = False
+
+SIDRA_URL = "https://apisidra.ibge.gov.br/values/t/1737/n1/all/v/2266/p/all"
+RAW_JSON = RAW_DIR / "sidra_ipca_1737.json"
+
+# 1. Fetch & cache monthly IPCA index series from IBGE SIDRA API
+if not RAW_JSON.exists() or FORCE_DOWNLOAD:
+    r = requests.get(SIDRA_URL, timeout=60)
+    r.raise_for_status()
+    raw_data = r.json()
+    RAW_JSON.write_text(json.dumps(raw_data, ensure_ascii=False), encoding="utf-8")
+    print(f"Downloaded SIDRA IPCA series: {RAW_JSON} ({len(raw_data) - 1} monthly rows)")
+else:
+    raw_data = json.loads(RAW_JSON.read_text(encoding="utf-8"))
+    print(f"Loaded cached SIDRA IPCA series: {RAW_JSON} ({len(raw_data) - 1} monthly rows)")
+
+# 2. Parse YYYYMM periods (row 0 is the SIDRA header row) and aggregate to annual means
+records = []
+for row in raw_data[1:]:
+    ym = str(row.get("D3C", "")).strip()
+    if len(ym) == 6 and ym.isdigit():
+        records.append({
+            "year": int(ym[:4]),
+            "month": int(ym[4:6]),
+            "ipca_index": pd.to_numeric(row.get("V"), errors="coerce"),
+        })
+
+ipca_monthly = pd.DataFrame(records).dropna(subset=["ipca_index"])
+ipca_monthly = ipca_monthly[ipca_monthly["year"].between(1985, 2025)]
+
+ipca_annual = (
+    ipca_monthly.groupby("year", as_index=False)
+    .agg(
+        months_covered=("month", "nunique"),
+        ipca_index=("ipca_index", "mean"),
+    )
+    .sort_values("year")
+    .reset_index(drop=True)
+)
+
+# 3. Compute multiplier to express nominal BRL values in constant 2025 BRL
+base_2025 = ipca_annual.loc[ipca_annual["year"] == 2025, "ipca_index"].iloc[0]
+ipca_annual["deflator_to_2025"] = base_2025 / ipca_annual["ipca_index"]
+
+out_path = CLEAN_DIR / "br_ipca_annual_1985_2025.csv"
+ipca_annual.to_csv(out_path, index=False)
+print(f"Saved: {out_path} | shape={ipca_annual.shape}")
+
+# 4. Benchmark-year audit
+audit_years = [1985, 1990, 1995, 2000, 2005, 2010, 2015, 2020, 2024, 2025]
+print("\n=== BENCHMARK-YEAR AUDIT (IBGE IPCA ANNUAL DEFLATOR TO 2025 BRL) ===")
+print(ipca_annual[ipca_annual["year"].isin(audit_years)].to_string(index=False))
+```
+
+---
+
+## Municipal ICMS Transfers (FINBRA / SICONFI via Base dos Dados)
+
+**Data Sources:**
+
+- **Secretaria do Tesouro Nacional (STN) & Base dos Dados — *FINBRA / SICONFI: Receitas Orçamentárias Municipais (1989–2025)* (`basedosdados.br_me_siconfi.municipio_receitas_orcamentarias`):**
+  - **License:** Source STN fiscal datasets (FINBRA and SICONFI) are public Brazilian federal open data under *Lei nº 12.527/2011* and *Decreto nº 8.777/2016*; Base dos Dados harmonized BigQuery tables are published under **CC BY 4.0**.
+  - **APA Citation:** Secretaria do Tesouro Nacional & Base dos Dados. (1989–2025). *Sistema de Informações Contábeis e Fiscais do Setor Público Brasileiro (SICONFI) / Finanças do Brasil (FINBRA): Receitas orçamentárias municipais* [Data set]. https://basedosdados.org/dataset/5a3dec52-8740-460e-b31d-0e0347979da0
+
+#### Download Municipal ICMS Transfers from Base dos Dados BigQuery (1989–2025)
+
+**Overview:**
+
+1. Authenticate via `pydata_google_auth` and query `basedosdados.br_me_siconfi.municipio_receitas_orcamentarias` in BigQuery across all three accounting regimes: historical FINBRA (1989–2012), the 2013 transition year, and modern SICONFI (2014–2025, `Receitas Brutas Realizadas`).
+2. Cache the unified national extract to `data/raw/icms_transfers/siconfi_finbra_icms_1989_2025.csv` (skipping the query if already cached and `FORCE_DOWNLOAD = False`).
+3. Print an account-label audit grouped by `(year, estagio, conta)` to verify chart-of-accounts consistency across regimes.
+
+```{python}
+#| label: icms-download
+
+import os
+from pathlib import Path
+
+import pandas as pd
+import pydata_google_auth
+from google.cloud import bigquery
+
+# Configuration
+RAW_DIR = Path("data/raw/icms_transfers")
+RAW_DIR.mkdir(parents=True, exist_ok=True)
+FORCE_DOWNLOAD = False
+
+PROJECT_ID = os.environ.get("GCP_PROJECT_ID", "econ526")
+OUT_CSV = RAW_DIR / "siconfi_finbra_icms_1989_2025.csv"
+
+QUERY = """
+SELECT
+    ano AS year,
+    sigla_uf AS uf,
+    id_municipio AS code_muni,
+    estagio,
+    portaria,
+    conta,
+    valor
+FROM `basedosdados.br_me_siconfi.municipio_receitas_orcamentarias`
+WHERE
+    -- Historical FINBRA (1989–2012)
+    (ano <= 2012 AND conta IN ('CPICMS', 'ICMS', 'Cota ICMS'))
+    -- Transition year (2013)
+    OR (ano = 2013 AND conta = 'Cota-Parte do ICMS' AND estagio = 'Receitas Realizadas')
+    -- Modern SICONFI (2014–2025)
+    OR (ano >= 2014 AND LOWER(conta) LIKE '%cota-parte do icms%'
+        AND LOWER(estagio) LIKE '%receitas brutas realizadas%')
+ORDER BY ano, id_municipio
+"""
+
+# 1. Query BigQuery Sandbox or reuse cached CSV
+if not OUT_CSV.exists() or FORCE_DOWNLOAD:
+    credentials = pydata_google_auth.get_user_credentials(
+        ["https://www.googleapis.com/auth/bigquery"],
+        auth_local_webserver=True,
+    )
+    client = bigquery.Client(project=PROJECT_ID, credentials=credentials)
+    job = client.query(QUERY)
+    df_icms = pd.DataFrame([dict(row) for row in job.result()])
+    df_icms.to_csv(OUT_CSV, index=False)
+    print(f"Downloaded FINBRA+SICONFI ICMS extract: {OUT_CSV} | shape={df_icms.shape}")
+else:
+    df_icms = pd.read_csv(OUT_CSV, dtype={"code_muni": str})
+    print(f"Loaded cached FINBRA+SICONFI ICMS extract: {OUT_CSV} | shape={df_icms.shape}")
+
+# 2. Audit distinct account labels by year
+acct_audit = (
+    df_icms.groupby(["year", "estagio", "conta"], dropna=False, as_index=False)
+    .agg(munis=("code_muni", "nunique"), total_B=("valor", lambda s: round(s.sum() / 1e9, 2)))
+)
+print("\n=== FINBRA + SICONFI ACCOUNT AUDIT (1989–2025) ===")
+print(acct_audit.to_string(index=False))
+```
+
+#### Clean Historical FINBRA (1989–2012) + SICONFI (2013–2025) ICMS Panel
+
+**Overview:**
+
+1. Load the unified BigQuery extract (`siconfi_finbra_icms_1989_2025.csv`), standardize `code_muni` to 7-digit strings, and deduplicate per `(year, code_muni)`—prioritizing parent `CPICMS`/`Cota-Parte do ICMS` lines over sub-accounts (fines, interest, debt recovery) or generic `ICMS` labels.
+2. Tag each row's reporting regime (`FINBRA` for $\le 2012$, `SICONFI` for $\ge 2013$) and extract 2-digit `uf_code`.
+3. Merge with the annual IPCA deflator (`br_ipca_annual_1985_2025.csv`) to compute constant 2025 BRL (`icms_real_2025_brl`) and annual state-level ICMS totals (`state_icms_real_2025_brl`) needed to scale RJ and MS indices, export to `data/clean/br_icms_muni_annual.csv`, and print a year-by-year coverage audit.
+
+```{python}
+#| label: icms-clean
+
+from pathlib import Path
+
+import pandas as pd
+
+# Configuration
+RAW_DIR = Path("data/raw/icms_transfers")
+CLEAN_DIR = Path("data/clean")
+CLEAN_DIR.mkdir(parents=True, exist_ok=True)
+
+raw_path = RAW_DIR / "siconfi_finbra_icms_1989_2025.csv"
+ipca_path = CLEAN_DIR / "br_ipca_annual_1985_2025.csv"
+
+# 1. Load & standardize 1989–2025 FINBRA + SICONFI municipal ICMS transfers
+raw = pd.read_csv(raw_path, dtype={"code_muni": str}).dropna(subset=["code_muni"])
+raw["code_muni"] = raw["code_muni"].astype(str).str.strip().str.zfill(7)
+raw["valor"] = pd.to_numeric(raw["valor"], errors="coerce")
+
+# Exclude sub-lines if any appear; prefer CPICMS over generic ICMS if both exist in 1995–1996
+raw["is_subline"] = raw["conta"].str.lower().str.contains(
+    r"multa|juros|dívida ativa|divida ativa|principal", regex=True, na=False
+)
+raw["conta_priority"] = raw["conta"].map(
+    {"CPICMS": 0, "Cota ICMS": 0, "Cota-Parte do ICMS": 0, "ICMS": 1}
+).fillna(2)
+
+icms_panel = (
+    raw.sort_values(
+        ["year", "code_muni", "is_subline", "conta_priority", "valor"],
+        ascending=[True, True, True, True, False],
+    )
+    .drop_duplicates(subset=["year", "code_muni"], keep="first")
+    .rename(columns={"valor": "icms_nominal_brl"})[["year", "code_muni", "icms_nominal_brl"]]
+    .sort_values(["year", "code_muni"])
+    .reset_index(drop=True)
+)
+icms_panel["source"] = icms_panel["year"].apply(lambda y: "FINBRA" if y <= 2012 else "SICONFI")
+icms_panel["uf_code"] = icms_panel["code_muni"].str[:2]
+
+# 2. Deflate to constant 2025 BRL and compute state-year ICMS totals (for RJ/MS index scaling)
+ipca = pd.read_csv(ipca_path)[["year", "deflator_to_2025"]]
+icms_panel = icms_panel.merge(ipca, on="year", how="left")
+icms_panel["icms_real_2025_brl"] = icms_panel["icms_nominal_brl"] * icms_panel["deflator_to_2025"]
+
+state_totals = (
+    icms_panel.groupby(["year", "uf_code"], as_index=False)
+    .agg(state_icms_real_2025_brl=("icms_real_2025_brl", "sum"))
+)
+icms_panel = icms_panel.merge(state_totals, on=["year", "uf_code"], how="left")
+
+out_path = CLEAN_DIR / "br_icms_muni_annual.csv"
+icms_panel.to_csv(out_path, index=False)
+print(f"Saved: {out_path} | shape={icms_panel.shape}")
+
+# 3. Year-by-year coverage audit
+audit = (
+    icms_panel.groupby(["year", "source"], as_index=False)
+    .agg(
+        munis=("code_muni", "nunique"),
+        non_null=("icms_real_2025_brl", lambda s: s.notna().sum()),
+        total_real_B=("icms_real_2025_brl", lambda s: round(s.sum() / 1e9, 2)),
+    )
+)
+print("\n=== YEAR-BY-YEAR AUDIT (MUNICIPAL ICMS TRANSFERS, CONSTANT 2025 BRL) ===")
+print(audit.to_string(index=False))
+```
+
+---
+
+## Municipal Economic & Agricultural Production (IBGE PIB)
+
+**Data Sources:**
+
+- **Instituto Brasileiro de Geografia e Estatística (IBGE) — *Produto Interno Bruto dos Municípios* (2002–2021+), accessed via Base dos Dados:**
+  - **License:** Source IBGE data are public Brazilian federal open data under *Lei nº 12.527/2011* and *Decreto nº 8.777/2016*; Base dos Dados treated tables are published under **CC BY 4.0**.
+  - **APA Citation:** Instituto Brasileiro de Geografia e Estatística & Base dos Dados. (2002–2021). *Produto Interno Bruto (PIB) dos Municípios* [Data set]. https://basedosdados.org/dataset/fcf025ca-8b19-4131-8e2d-5ddb12492347
+
+#### Download & Clean Municipal GDP and Agricultural GVA (2002–2021+)
+
+**Overview:**
+
+1. Query `basedosdados.br_ibge_pib.municipio` via BigQuery Sandbox for total municipal GDP (`pib`) and sectoral gross value added (`va_agropecuaria`, `va_industria`, `va_servicos`), caching the raw extract to `data/raw/gdp/ibge_pib_municipios.csv`.
+2. Convert values to constant 2025 BRL using the IPCA deflator (`br_ipca_annual_1985_2025.csv`), and merge municipal areas (`br_municipalities_master.csv`) to compute production intensity per km².
+3. Export to `data/clean/br_gdp_muni_annual.csv` and print a year-by-year coverage audit.
+
+```{python}
+#| label: gdp-download-clean
+
+import os
+from pathlib import Path
+
+import pandas as pd
+import pydata_google_auth
+from google.cloud import bigquery
+
+# Configuration
+RAW_DIR = Path("data/raw/gdp")
+CLEAN_DIR = Path("data/clean")
+RAW_DIR.mkdir(parents=True, exist_ok=True)
+CLEAN_DIR.mkdir(parents=True, exist_ok=True)
+FORCE_DOWNLOAD = False
+
+PROJECT_ID = os.environ.get("GCP_PROJECT_ID", "econ526")
+RAW_CSV = RAW_DIR / "ibge_pib_municipios.csv"
+
+QUERY = """
+SELECT
+    ano AS year,
+    id_municipio AS code_muni,
+    pib AS gdp_nominal_brl,
+    va_agropecuaria AS ag_gva_nominal_brl,
+    va_industria AS ind_gva_nominal_brl,
+    va_servicos AS srv_gva_nominal_brl
+FROM `basedosdados.br_ibge_pib.municipio`
+ORDER BY ano, id_municipio
+"""
+
+# 1. Download or load cached IBGE municipal GDP table
+if not RAW_CSV.exists() or FORCE_DOWNLOAD:
+    credentials = pydata_google_auth.get_user_credentials(
+        ["https://www.googleapis.com/auth/bigquery"],
+        auth_local_webserver=True,
+    )
+    client = bigquery.Client(project=PROJECT_ID, credentials=credentials)
+    job = client.query(QUERY)
+    gdp = pd.DataFrame([dict(row) for row in job.result()])
+    gdp.to_csv(RAW_CSV, index=False)
+    print(f"Downloaded IBGE PIB: {RAW_CSV} | shape={gdp.shape}")
+else:
+    gdp = pd.read_csv(RAW_CSV, dtype={"code_muni": str})
+    print(f"Loaded cached IBGE PIB: {RAW_CSV} | shape={gdp.shape}")
+
+# 2. Standardize keys, deflate to constant 2025 BRL, and compute per-km2 production
+gdp = gdp.dropna(subset=["code_muni"]).copy()
+gdp["code_muni"] = gdp["code_muni"].astype(str).str.strip().str.zfill(7)
+num_cols = ["gdp_nominal_brl", "ag_gva_nominal_brl", "ind_gva_nominal_brl", "srv_gva_nominal_brl"]
+for col in num_cols:
+    gdp[col] = pd.to_numeric(gdp[col], errors="coerce")
+
+ipca = pd.read_csv(CLEAN_DIR / "br_ipca_annual_1985_2025.csv")[["year", "deflator_to_2025"]]
+muni_area = pd.read_csv(
+    CLEAN_DIR / "br_municipalities_master.csv", dtype={"code_muni": str}
+)[["code_muni", "muni_area_km2"]]
+
+gdp = gdp.merge(ipca, on="year", how="left").merge(muni_area, on="code_muni", how="left")
+
+gdp["gdp_real_2025_brl"] = gdp["gdp_nominal_brl"] * gdp["deflator_to_2025"]
+gdp["ag_gva_real_2025_brl"] = gdp["ag_gva_nominal_brl"] * gdp["deflator_to_2025"]
+gdp["gdp_real_per_km2"] = gdp["gdp_real_2025_brl"] / gdp["muni_area_km2"]
+gdp["ag_gva_real_per_km2"] = gdp["ag_gva_real_2025_brl"] / gdp["muni_area_km2"]
+
+out_path = CLEAN_DIR / "br_gdp_muni_annual.csv"
+gdp.to_csv(out_path, index=False)
+print(f"Saved: {out_path} | shape={gdp.shape}")
+
+# 3. Year-by-year audit
+audit = (
+    gdp.groupby("year", as_index=False)
+    .agg(
+        munis=("code_muni", "nunique"),
+        gdp_trillion_2025=("gdp_real_2025_brl", lambda s: round(s.sum() / 1e12, 2)),
+        ag_share_pct=(
+            "ag_gva_real_2025_brl",
+            lambda s: round(100 * s.sum() / gdp.loc[s.index, "gdp_real_2025_brl"].sum(), 2),
+        ),
+    )
+)
+print("\n=== YEAR-BY-YEAR AUDIT (MUNICIPAL GDP & AGRICULTURAL GVA, CONSTANT 2025 BRL) ===")
+print(audit.to_string(index=False))
+```
+
+---
+
+## Conservation Units (CNUC) & Indigenous Lands (FUNAI)
+
+**Data Sources:**
+
+- **Ministério do Meio Ambiente e Mudança do Clima (MMA) — *Cadastro Nacional de Unidades de Conservação (CNUC)* Polygons (March 2025 snapshot), accessed via `geobr`:**
+  - **License:** Source MMA data are public Brazilian federal open data under *Lei nº 12.527/2011* and *Decreto nº 8.777/2016*; the `geobr` R package is released under the MIT License.
+  - **APA Citation:** Ministério do Meio Ambiente e Mudança do Clima. (2025). *Cadastro Nacional de Unidades de Conservação (CNUC): Base georreferenciada de Unidades de Conservação* [Data set]. https://dados.mma.gov.br/dataset/unidadesdeconservacao
+- **Fundação Nacional dos Povos Indígenas (FUNAI) — *Terras Indígenas* (2025), accessed via `geobr`:**
+  - **License:** Source FUNAI data are public Brazilian federal open data (*Lei nº 12.527/2011*, *Decreto nº 8.777/2016*); the `geobr` R package is released under the MIT License.
+  - **APA Citation:** Fundação Nacional dos Povos Indígenas. (2025). *Terras Indígenas do Brasil: Polígonos georreferenciados* [Data set]. https://www.gov.br/funai/pt-br/atuacao/terras-indigenas/geoprocessamento-e-mapas
+
+#### Clean Annual Municipal UC & TI Area Panel (1985–2024)
+
+**Overview:**
+
+1. Load the cleaned 2025 municipal boundaries (`br_municipalities_2025_epsg4326.gpkg`), and download/cache official MMA CNUC Conservation Units (`geobr::read_conservation_units(date = 202503)`) and 2025 FUNAI Indigenous Lands (`geobr::read_indigenous_land(year = 2025)`) into `data/raw/protected_areas/` as `terra::SpatVector` objects.
+2. Align all layers to MapBiomas's native CRS (**EPSG:4326**, WGS 84), repair invalid geometries with `terra::makeValid()`, and standardize CNUC creation-year (`cria_ano`) and administrative-level (`esfera`) attributes (treating 2025 FUNAI Indigenous Lands as time-invariant across 1985–2024, as the `geobr` snapshot does not include historical homologation dates).
+3. Pre-clip CNUC and FUNAI polygons against municipal boundaries once via `terra::intersect()` and pre-dissolve the time-invariant Indigenous Lands once per municipality. Then, for each year $t \in [1985, 2024]$, filter active CNUC polygons (`creation_year <= t`) using `terra` row indexing, dissolve overlapping polygons (`terra::aggregate(..., by = "code_muni", dissolve = TRUE)`) only for municipalities with multiple polygons—separately for (a) all UCs, (b) municipal-only UCs (`is_muni_uc`), and (c) municipalities containing both UCs and Indigenous Lands—and compute exact non-overlapping ellipsoidal areas in km² via `terra::expanse()`.
+4. Pad to a balanced municipality-year grid (`1985–2024`), run integrity and GEOS sliver-noise checks (clamping minor `< 1 km²` `uc_all > uc_ti` boundary slivers), export to `data/clean/br_uc_ti_muni_annual.csv`, and print a benchmark-year coverage audit.
+
+```{r}
+#| label: uc-ti-clean
+
+# Configuration
+RAW_PA_DIR <- "data/raw/protected_areas"
+CLEAN_DIR <- "data/clean"
+dir.create(RAW_PA_DIR, recursive = TRUE, showWarnings = FALSE)
+dir.create(CLEAN_DIR, recursive = TRUE, showWarnings = FALSE)
+FORCE_DOWNLOAD <- FALSE
+TARGET_CRS <- "EPSG:4326"
+TARGET_YEARS <- 1985:2024
+
+# Load cleaned 2025 municipal polygons (already EPSG:4326 & valid from geo-download-clean)
+muni_v <- terra::vect(file.path(CLEAN_DIR, "br_municipalities_2025_epsg4326.gpkg")) |>
+  tidyterra::select(code_muni, muni_area_km2)
+muni_tbl <- as_tibble(muni_v)
+
+# 1. Download & cache official MMA CNUC polygons via geobr (March 2025 snapshot)
+cnuc_gpkg <- file.path(RAW_PA_DIR, "cnuc_ucs_202503.gpkg")
+if (!file.exists(cnuc_gpkg) || FORCE_DOWNLOAD) {
+  cnuc_sf <- geobr::read_conservation_units(date = 202503, simplified = FALSE, showProgress = FALSE)
+  terra::writeVector(terra::vect(cnuc_sf), cnuc_gpkg, overwrite = TRUE)
+}
+cnuc_v <- terra::vect(cnuc_gpkg) |>
+  terra::project(TARGET_CRS) |>
+  terra::makeValid()
+
+# Standardize CNUC attribute names (handles common MMA/geobr field-name variants)
+names(cnuc_v) <- tolower(names(cnuc_v))
+yr_col <- intersect(c("cria_ano", "ano_cria", "ano_criacao", "anocriacao", "creation_year"), names(cnuc_v))[1]
+esf_col <- intersect(c("esfera", "esfera_adm", "government_level"), names(cnuc_v))[1]
+
+cnuc_v <- cnuc_v |>
+  tidyterra::mutate(
+    creation_year = as.integer(str_extract(as.character(.data[[yr_col]]), "\\d{4}")),
+    esfera = toupper(trimws(as.character(.data[[esf_col]]))),
+    is_muni_uc = str_detect(esfera, "MUNICIP")
+  ) |>
+  tidyterra::filter(!is.na(creation_year)) |>
+  tidyterra::select(creation_year, is_muni_uc)
+
+# 2. Download & cache 2025 FUNAI Indigenous Lands via geobr (time-invariant across 1985–2024)
+ti_gpkg <- file.path(RAW_PA_DIR, "funai_indigenous_lands_2025.gpkg")
+if (!file.exists(ti_gpkg) || FORCE_DOWNLOAD) {
+  ti_sf <- geobr::read_indigenous_land(year = 2025, simplified = FALSE, showProgress = FALSE)
+  terra::writeVector(terra::vect(ti_sf), ti_gpkg, overwrite = TRUE)
+}
+ti_v <- terra::vect(ti_gpkg) |>
+  terra::project(TARGET_CRS) |>
+  terra::makeValid()
+
+# 3. Pre-clip CNUC & FUNAI to municipalities ONCE, and pre-dissolve time-invariant TIs ONCE
+muni_id_v <- muni_v |> tidyterra::select(code_muni)
+cnuc_muni_int <- terra::intersect(muni_id_v, cnuc_v)
+ti_muni_int <- terra::intersect(muni_id_v, ti_v) |> tidyterra::select(code_muni)
+
+ti_dissolved <- terra::aggregate(ti_muni_int, by = "code_muni", dissolve = TRUE)
+ti_area_tbl <- tibble(
+  code_muni = ti_dissolved$code_muni,
+  ti_only_area_km2 = terra::expanse(ti_dissolved, unit = "km")
+)
+
+# Helper: dissolve only municipalities with >1 polygon and compute exact ellipsoidal area (km2)
+dissolve_muni_area <- function(clipped_v, col_name) {
+  if (is.null(clipped_v) || nrow(clipped_v) == 0) {
+    return(tibble(code_muni = character(), !!col_name := numeric()))
+  }
+  counts <- table(clipped_v$code_muni)
+  multi_ids <- names(counts)[counts > 1L]
+  is_multi <- clipped_v$code_muni %in% multi_ids
+
+  single_tbl <- if (any(!is_multi)) {
+    s_v <- clipped_v[!is_multi]
+    tibble(code_muni = s_v$code_muni, !!col_name := terra::expanse(s_v, unit = "km"))
+  } else {
+    tibble(code_muni = character(), !!col_name := numeric())
+  }
+
+  multi_tbl <- if (any(is_multi)) {
+    m_v <- terra::aggregate(clipped_v[is_multi], by = "code_muni", dissolve = TRUE)
+    tibble(code_muni = m_v$code_muni, !!col_name := terra::expanse(m_v, unit = "km"))
+  } else {
+    tibble(code_muni = character(), !!col_name := numeric())
+  }
+
+  bind_rows(single_tbl, multi_tbl)
+}
+
+# 4. Compute annual non-overlapping UC, Municipal-UC, and UC+TI coverage
+annual_frames <- map(TARGET_YEARS, function(yr) {
+  idx_uc <- which(cnuc_muni_int$creation_year <= yr)
+  idx_muni <- which(cnuc_muni_int$creation_year <= yr & cnuc_muni_int$is_muni_uc)
+
+  uc_sub <- if (length(idx_uc) > 0) cnuc_muni_int[idx_uc] |> tidyterra::select(code_muni) else NULL
+  muni_sub <- if (length(idx_muni) > 0) cnuc_muni_int[idx_muni] |> tidyterra::select(code_muni) else NULL
+
+  a_uc <- dissolve_muni_area(uc_sub, "uc_all_area_km2")
+  a_muni <- dissolve_muni_area(muni_sub, "uc_muni_area_km2")
+
+  # Only dissolve UC + TI for municipalities that have BOTH in year yr
+  both_codes <- intersect(a_uc$code_muni, ti_area_tbl$code_muni)
+  a_both <- if (length(both_codes) > 0) {
+    both_v <- rbind(
+      uc_sub[uc_sub$code_muni %in% both_codes],
+      ti_dissolved[ti_dissolved$code_muni %in% both_codes]
+    )
+    dissolve_muni_area(both_v, "uc_ti_area_km2")
+  } else {
+    tibble(code_muni = character(), uc_ti_area_km2 = numeric())
+  }
+
+  a_ucti <- bind_rows(
+    a_uc |> filter(!(code_muni %in% both_codes)) |> rename(uc_ti_area_km2 = uc_all_area_km2),
+    ti_area_tbl |> filter(!(code_muni %in% both_codes)) |> rename(uc_ti_area_km2 = ti_only_area_km2),
+    a_both
+  )
+
+  if (yr %% 5 == 0 || yr == max(TARGET_YEARS)) message("  Finished UC/TI year ", yr)
+
+  muni_tbl |>
+    mutate(year = yr, .before = 1) |>
+    left_join(a_uc, by = "code_muni") |>
+    left_join(a_muni, by = "code_muni") |>
+    left_join(a_ucti, by = "code_muni") |>
+    mutate(
+      across(ends_with("_area_km2"), ~ replace_na(.x, 0.0)),
+      uc_all_share = pmin(uc_all_area_km2 / muni_area_km2, 1.0),
+      uc_muni_share = pmin(uc_muni_area_km2 / muni_area_km2, 1.0),
+      uc_ti_share = pmin(uc_ti_area_km2 / muni_area_km2, 1.0),
+      has_any_uc = as.integer(uc_all_area_km2 > 0),
+      has_muni_uc = as.integer(uc_muni_area_km2 > 0)
+    )
+})
+
+# 5. Bind, export, and run full integrity audit (uses annual_frames already in memory)
+uc_panel <- bind_rows(annual_frames) |> arrange(year, code_muni)
+out_path <- file.path(CLEAN_DIR, "br_uc_ti_muni_annual.csv")
+write_csv(uc_panel, out_path)
+cat("Saved:", out_path, "| rows =", nrow(uc_panel), "\n\n")
+
+# Integrity assertions
+cat("=== INTEGRITY CHECKS ===\n")
+cat("Expected rows (40 x 5,571 = 222,840):", nrow(uc_panel), "\n")
+cat("Any NA values:", sum(is.na(uc_panel)), "\n")
+cat("Violations (uc_muni > uc_all):", sum(uc_panel$uc_muni_area_km2 > uc_panel$uc_all_area_km2 + 1e-4), "\n")
+cat("Violations (uc_all > uc_ti):", sum(uc_panel$uc_all_area_km2 > uc_panel$uc_ti_area_km2 + 1e-4), "\n")
+cat("Max share (all / muni / uc_ti):",
+    round(max(uc_panel$uc_all_share), 4), "/",
+    round(max(uc_panel$uc_muni_share), 4), "/",
+    round(max(uc_panel$uc_ti_share), 4), "\n\n")
+
+# Benchmark-year coverage & TI-contribution audit
+audit <- uc_panel |>
+  filter(year %in% c(1985, 1990, 1995, 2000, 2005, 2010, 2015, 2020, 2024)) |>
+  group_by(year) |>
+  summarise(
+    munis = n_distinct(code_muni),
+    with_any_uc = sum(has_any_uc),
+    with_muni_uc = sum(has_muni_uc),
+    with_uc_or_ti = sum(uc_ti_area_km2 > 0),
+    total_uc_km2 = round(sum(uc_all_area_km2), 0),
+    total_ucti_km2 = round(sum(uc_ti_area_km2), 0),
+    ti_net_added_km2 = round(sum(uc_ti_area_km2 - uc_all_area_km2), 0),
+    .groups = "drop"
+  )
+
+cat("=== PROTECTED AREAS AUDIT (NON-OVERLAPPING DISSOLVED AREAS, EPSG:4326) ===\n")
+print(audit)
+
+# 6. Inspect GEOS dissolve sliver noise where uc_all_area_km2 > uc_ti_area_km2
+sliver_check <- uc_panel |>
+  filter(uc_all_area_km2 > uc_ti_area_km2 + 1e-4) |>
+  mutate(diff_km2 = uc_all_area_km2 - uc_ti_area_km2) |>
+  summarise(
+    n_rows = n(),
+    n_munis = n_distinct(code_muni),
+    max_diff_km2 = if (n() > 0) max(diff_km2) else 0.0
+  )
+cat("\n=== SLIVER NOISE CHECK (uc_all > uc_ti) ===\n")
+print(sliver_check)
+
+# 7. Clamp minor sliver noise (< 1 km2) and overwrite clean CSV
+if (sliver_check$n_rows > 0 && sliver_check$max_diff_km2 < 1.0) {
+  uc_panel <- uc_panel |>
+    mutate(
+      uc_ti_area_km2 = pmax(uc_ti_area_km2, uc_all_area_km2),
+      uc_ti_share = pmin(uc_ti_area_km2 / muni_area_km2, 1.0)
+    )
+  write_csv(uc_panel, out_path)
+  cat("Clamped minor sliver noise (< 1 km2) and updated:", out_path, "\n")
+} else if (sliver_check$n_rows > 0) {
+  warning("Large uc_all > uc_ti discrepancy detected (max_diff_km2 >= 1 km2); inspect before clamping.")
+}
+
+```
+
+---
+
+## Land Use Change ($\Delta L_{i,t}$) & Undeveloped Land Stocks ($u^U_{i,t-1}, u^P_{i,t-1}$)
+
+**Data Sources:**
+
+* **Projeto MapBiomas — Collection 11 *Mapas Anuais de Cobertura e Uso da Terra do Brasil* (30m Landsat, `EPSG:4326`, 1985–2025), accessed via Google Earth Engine (`projects/mapbiomas-public/assets/brazil/lulc/collection11/mapbiomas_brazil_collection11_coverage_v3`):**
+  * **License:** Creative Commons Attribution-ShareAlike 4.0 International (**CC BY-SA 4.0**), permitting free academic and public reuse with attribution and share-alike terms.
+  * **APA Citation:** Projeto MapBiomas. (2026). *Coleção 11 da Série Anual de Mapas de Cobertura e Uso da Terra do Brasil (1985–2025)* [Data set]. https://brasil.mapbiomas.org/colecoes-mapbiomas/
+
+**Study Sample Scope (15 States):**
+
+* **Core Treated States (6):** Minas Gerais (`31`), Mato Grosso do Sul (`50`), Pernambuco (`26`), Paraná (`41`), Rio de Janeiro (`33`), Rio Grande do Sul (`43`).
+* **Placebo Treated State (1):** Ceará (`23`, solid-waste ICMS-E with zero PA criterion).
+* **Non-Amazon Never-Treated Controls (8):** Alagoas (`27`), Bahia (`29`), Espírito Santo (`32`), Maranhão (`21`), Paraíba (`25`), Rio Grande do Norte (`24`), Santa Catarina (`42`), Sergipe (`28`).
+
+---
+
+### 1. Authenticate Standard GEE, Load 15-State Municipalities & Protected Areas, & Run Pre-Flight Calibration
+
+**Overview:**
+
+1. Initialize Google Earth Engine on the **standard endpoint** (`https://earthengine.googleapis.com` for superior tile caching and lower EECU-hour burn on Contributor Tier) with strict socket (`130s`) and server-side (`120s`) deadlines, and auto-detect the latest live public MapBiomas Brazil 30m Coverage asset (`Collection 11 v3`).
+2. Load the cleaned 2025 IBGE municipal boundaries (`br_municipalities_2025_epsg4326.gpkg`), filter to the **15 study states**, and load cached MMA CNUC Conservation Units + FUNAI Indigenous Lands from `data/raw/protected_areas/` (matching `uc-ti-clean`'s `EPSG:4326` alignment, `1985L` floor, and dropping any CNUC rows without a valid creation year), simplifying all polygons to sub-pixel tolerance (`0.0001° ≈ 11 m`) and stripping non-polygonal slivers.
+3. Run a fast pre-flight calibration check on 4 test municipalities inside the 15-state sample (3 small Minas Gerais municipalities + 1 PA-containing municipality from `br_uc_ti_muni_annual.csv`), confirming that unweighted binary `ee.Reducer.mean()` aligns tightly with ellipsoidal areas and that server-side PA rasterization reconciles with `uc_ti_area_km2` within 5%.
+
+```{python}
+#| label: mapbiomas-gee-setup
+
+import json
+import os
+import re
+import socket
+import time
+from pathlib import Path
+
+import ee
+import geopandas as gpd
+import numpy as np
+import pandas as pd
+from shapely.geometry import GeometryCollection, MultiPolygon, Polygon
+
+# Hard socket timeout prevents silent indefinite hangs on Windows/reticulate
+socket.setdefaulttimeout(130)
+
+# Shared pipeline configuration
+PROJECT_ID = os.environ.get("GCP_PROJECT_ID", "econ526")
+CLEAN_DIR = Path("data/clean")
+PA_RAW_DIR = Path("data/raw/protected_areas")
+CACHE_DIR = Path("data/raw/mapbiomas/cache_annual_15states")
+CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+# 15 Study States: 6 Core Treated (MG, MS, PE, PR, RJ, RS) + CE Placebo + 8 Non-Amazon Controls
+STUDY_UF_CODES = {
+    "21",  # MA (Control)
+    "23",  # CE (Placebo)
+    "24",  # RN (Control)
+    "25",  # PB (Control)
+    "26",  # PE (Treated)
+    "27",  # AL (Control)
+    "28",  # SE (Control)
+    "29",  # BA (Control)
+    "31",  # MG (Treated)
+    "32",  # ES (Control)
+    "33",  # RJ (Treated)
+    "41",  # PR (Treated)
+    "42",  # SC (Control)
+    "43",  # RS (Treated)
+    "50",  # MS (Treated)
+}
+
+YEARS = list(range(1985, 2025))  # 1985..2024
+FORCE_REEXTRACT = False
+MAX_WORKERS = 10                 # Matches urllib3 default pool size & GEE sweet spot
+MAX_TRANSIENT_RETRIES = 4
+
+# MapBiomas Collection 9/10/11 class codes
+# Natural vegetation (strictly excludes 9 = Forest Plantation / Silvicultura)
+NAT_VEG_CODES = [3, 4, 5, 6, 7, 11, 12, 13, 29, 32, 49, 50, 77, 84]
+# Anthropic / developed (Farming + Silvicultura + Urban/Mining/Energy/Other Non-Vegetated)
+ANTHROPIC_CODES = [
+    9, 15, 18, 19, 20, 21, 24, 25, 30,
+    35, 36, 39, 40, 41, 46, 47, 48, 62, 75, 91,
+]
+assert not (set(NAT_VEG_CODES) & set(ANTHROPIC_CODES)), "Overlap between natural and anthropic class codes."
+FROM_CODES = NAT_VEG_CODES + ANTHROPIC_CODES
+TO_CODES = [1] * len(NAT_VEG_CODES) + [2] * len(ANTHROPIC_CODES)
+
+# 1. Initialize Google Earth Engine on the Standard Endpoint (better caching & lower EECU burn)
+STD_GEE_URL = "https://earthengine.googleapis.com"
+try:
+    ee.Initialize(project=PROJECT_ID, opt_url=STD_GEE_URL)
+except Exception:
+    ee.Authenticate()
+    ee.Initialize(project=PROJECT_ID, opt_url=STD_GEE_URL)
+
+if hasattr(ee.data, "setDeadline"):
+    ee.data.setDeadline(120_000)  # 120s server-side deadline per GEE request
+print(f"GEE Standard Endpoint initialized for project: {PROJECT_ID}")
+
+# 2. Auto-detect latest live MapBiomas Brazil 30m Coverage asset
+CANDIDATE_ASSETS = [
+    "projects/mapbiomas-public/assets/brazil/lulc/collection11/mapbiomas_brazil_collection11_coverage_v3",
+    "projects/mapbiomas-public/assets/brazil/lulc/collection11/mapbiomas_brazil_collection11_coverage_v2",
+    "projects/mapbiomas-public/assets/brazil/lulc/collection11/mapbiomas_brazil_collection11_coverage_v1",
+    "projects/mapbiomas-public/assets/brazil/lulc/collection10/mapbiomas_brazil_collection10_coverage_v2",
+    "projects/mapbiomas-public/assets/brazil/lulc/collection10/mapbiomas_brazil_collection10_coverage_v1",
+    "projects/mapbiomas-public/assets/brazil/lulc/collection9/mapbiomas_collection90_integration_v1",
+]
+
+MB_ASSET_ID = None
+MB_BANDS = []
+for asset_id in CANDIDATE_ASSETS:
+    try:
+        bands = ee.Image(asset_id).bandNames().getInfo()
+        if bands:
+            MB_ASSET_ID = asset_id
+            MB_BANDS = bands
+            break
+    except Exception:
+        continue
+
+if MB_ASSET_ID is None:
+    raise RuntimeError("Could not access any public MapBiomas GEE coverage asset.")
+
+mb_img = ee.Image(MB_ASSET_ID)
+avail_years = sorted(
+    int(b.split("_")[-1])
+    for b in MB_BANDS
+    if b.startswith("classification_") and b.split("_")[-1].isdigit()
+)
+YEARS = [y for y in YEARS if y in avail_years]
+assert len(YEARS) >= 2, f"Insufficient target years found in {MB_ASSET_ID}: {YEARS}"
+print(f"Using GEE asset: {MB_ASSET_ID}")
+print(f"Available years: {min(avail_years)}–{max(avail_years)} | Target years: {min(YEARS)}–{max(YEARS)}")
+
+
+def extract_polygonal(geom):
+    """Strip non-polygonal slivers (Points/LineStrings) from GeometryCollections."""
+    if geom is None or geom.is_empty:
+        return None
+    if isinstance(geom, (Polygon, MultiPolygon)):
+        return geom
+    if isinstance(geom, GeometryCollection):
+        polys = []
+        for g in geom.geoms:
+            if isinstance(g, Polygon) and not g.is_empty:
+                polys.append(g)
+            elif isinstance(g, MultiPolygon) and not g.is_empty:
+                polys.extend(g.geoms)
+        if not polys:
+            return None
+        return polys[0] if len(polys) == 1 else MultiPolygon(polys)
+    return None
+
+
+def clean_polygons_gdf(gdf: gpd.GeoDataFrame, tol: float = 0.0001) -> gpd.GeoDataFrame:
+    """Align to EPSG:4326, simplify to sub-pixel tolerance (~11m), validate, and drop empty slivers."""
+    out = gdf.copy()
+    if out.crs is None or out.crs.to_epsg() != 4326:
+        out = out.to_crs(epsg=4326)
+    out["geometry"] = out["geometry"].simplify(tol, preserve_topology=True).make_valid()
+    out["geometry"] = out["geometry"].apply(extract_polygonal)
+    return out[out["geometry"].notna() & ~out["geometry"].is_empty].reset_index(drop=True)
+
+
+# 3. Load 2025 IBGE municipal polygons and filter to the 15 study states
+muni_gdf = gpd.read_file(CLEAN_DIR / "br_municipalities_2025_epsg4326.gpkg")[
+    ["code_muni", "muni_area_km2", "geometry"]
+]
+muni_gdf["code_muni"] = muni_gdf["code_muni"].astype(str).str.zfill(7)
+muni_gdf = muni_gdf[muni_gdf["code_muni"].str[:2].isin(STUDY_UF_CODES)].copy()
+muni_gdf = clean_polygons_gdf(muni_gdf).sort_values("code_muni").reset_index(drop=True)
+assert set(muni_gdf["code_muni"].str[:2]) == STUDY_UF_CODES, "Missing one or more study states in muni_gdf."
+print(
+    f"Loaded {len(muni_gdf)} municipal polygons across {len(STUDY_UF_CODES)} study states "
+    f"({muni_gdf['muni_area_km2'].sum():,.0f} km2 total)."
+)
+
+# 4. Load cached CNUC Conservation Units & FUNAI Indigenous Lands from uc-ti-clean
+pa_files = sorted(PA_RAW_DIR.glob("*.gpkg")) + sorted(PA_RAW_DIR.glob("*.shp"))
+if not pa_files:
+    raise FileNotFoundError(f"No cached UC/TI vector files found in {PA_RAW_DIR}. Run uc-ti-clean first.")
+
+uc_candidates = [p for p in pa_files if re.search(r"(cnuc|conserv|(^|[_-])uc([_-]|\.|$))", p.name, re.I)]
+ti_candidates = [p for p in pa_files if re.search(r"(funai|indig|(^|[_-])ti([_-]|\.|$))", p.name, re.I)]
+if not uc_candidates:
+    raise FileNotFoundError(f"Could not locate CNUC UC file in {[p.name for p in pa_files]}")
+
+
+def parse_creation_year(series: pd.Series) -> pd.Series:
+    """Extract 4-digit creation year (matching uc-ti-clean: return NaN if unparseable, floor at 1985)."""
+    def _one(val):
+        if pd.isna(val):
+            return np.nan
+        m = re.search(r"(1[789]\d{2}|20\d{2})", str(val))
+        return int(m.group(1)) if m else np.nan
+    return series.apply(_one)
+
+
+uc_raw = gpd.read_file(uc_candidates[0])
+yr_cols = [c for c in uc_raw.columns if re.search(r"(creation|cria|year|ano|date)", c, re.I)]
+if not yr_cols:
+    raise KeyError(f"No creation-year column found in {uc_candidates[0].name}: {uc_raw.columns.tolist()}")
+uc_yr_col = next((c for c in yr_cols if re.search(r"(creation|cria)", c, re.I)), yr_cols[0])
+
+uc_clean = uc_raw[[uc_yr_col, "geometry"]].copy()
+uc_clean["creation_year"] = parse_creation_year(uc_clean[uc_yr_col])
+n_uc_na = int(uc_clean["creation_year"].isna().sum())
+uc_clean = uc_clean.dropna(subset=["creation_year"]).copy()
+uc_clean["creation_year"] = uc_clean["creation_year"].astype(int).clip(lower=1985)
+uc_clean = uc_clean[uc_clean["creation_year"] <= max(YEARS)][["creation_year", "geometry"]]
+uc_clean = clean_polygons_gdf(uc_clean)
+
+pa_parts = [uc_clean]
+ti_count = 0
+if ti_candidates:
+    ti_raw = gpd.read_file(ti_candidates[0])[["geometry"]].copy()
+    # Match uc-ti-clean: FUNAI Indigenous Lands treated as time-invariant 1985L
+    ti_raw["creation_year"] = 1985
+    ti_clean = clean_polygons_gdf(ti_raw[["creation_year", "geometry"]])
+    ti_count = len(ti_clean)
+    pa_parts.append(ti_clean)
+
+pa_all_gdf = gpd.GeoDataFrame(pd.concat(pa_parts, ignore_index=True), crs="EPSG:4326")
+_ = pa_all_gdf.sindex  # Build spatial index once
+print(
+    f"Loaded Protected Areas: {len(uc_clean)} CNUC UCs ({uc_candidates[0].name}, col={uc_yr_col!r}, "
+    f"dropped_na_yr={n_uc_na}) + {ti_count} FUNAI TIs ({ti_candidates[0].name if ti_candidates else 'none'})"
+)
+
+
+def state_img(yr: int) -> ee.Image:
+    """Reclassify MapBiomas band for year `yr` into unmasked 3-state Byte image (1=Nat, 2=Anthropic, 0=Other)."""
+    return (
+        mb_img.select(f"classification_{yr}")
+        .remap(FROM_CODES, TO_CODES, defaultValue=0)
+        .unmask(0)
+        .toUint8()
+    )
+
+
+def clip_pa_for_batch(batch_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    """Spatially filter, clip, and dissolve intersecting PAs by creation_year for one municipal batch."""
+    batch_geom = batch_gdf.geometry.union_all()
+    cand_idx = pa_all_gdf.sindex.query(batch_geom, predicate="intersects")
+    if len(cand_idx) == 0:
+        return gpd.GeoDataFrame(columns=["creation_year", "geometry"], crs="EPSG:4326")
+
+    sub_pa = pa_all_gdf.iloc[cand_idx].copy()
+    clipped = gpd.clip(sub_pa, batch_geom)
+    if clipped.empty:
+        return gpd.GeoDataFrame(columns=["creation_year", "geometry"], crs="EPSG:4326")
+
+    clipped["geometry"] = clipped["geometry"].make_valid().apply(extract_polygonal)
+    clipped = clipped[clipped["geometry"].notna() & ~clipped["geometry"].is_empty]
+    if clipped.empty:
+        return gpd.GeoDataFrame(columns=["creation_year", "geometry"], crs="EPSG:4326")
+
+    diss = clipped.dissolve(by="creation_year", as_index=False)
+    diss["geometry"] = (
+        diss["geometry"].simplify(0.0001, preserve_topology=True).make_valid().apply(extract_polygonal)
+    )
+    diss = diss[diss["geometry"].notna() & ~diss["geometry"].is_empty].reset_index(drop=True)
+    diss["creation_year"] = diss["creation_year"].astype(int)
+    return diss
+
+
+def gdf_to_ee_fc(gdf: gpd.GeoDataFrame, cols: list[str]) -> ee.FeatureCollection:
+    """Serialize a clean GeoDataFrame subset to an ee.FeatureCollection."""
+    geojson = json.loads(gdf[cols + ["geometry"]].to_json())
+    return ee.FeatureCollection(geojson["features"])
+
+
+# 5. Pre-flight calibration check: 3 small MG munis + 1 PA-containing muni within the 15 study states
+t_pf = time.time()
+ref_yr = max(YEARS)
+uc_panel_ref = pd.read_csv(
+    CLEAN_DIR / "br_uc_ti_muni_annual.csv",
+    usecols=["year", "code_muni", "uc_ti_area_km2"],
+    dtype={"code_muni": str},
+)
+uc_panel_ref["code_muni"] = uc_panel_ref["code_muni"].str.zfill(7)
+
+pa_muni_cand = (
+    uc_panel_ref[(uc_panel_ref["year"] == ref_yr) & (uc_panel_ref["uc_ti_area_km2"] > 20.0)]
+    .merge(muni_gdf[["code_muni", "muni_area_km2"]], on="code_muni")
+    .query("muni_area_km2 < 1000")
+    .sort_values(["muni_area_km2", "code_muni"])
+    .head(1)
+)
+assert not pa_muni_cand.empty, f"No PA calibration municipality found for year {ref_yr}."
+
+probe_codes = list(
+    dict.fromkeys(
+        muni_gdf[muni_gdf["code_muni"].str.startswith("31")].nsmallest(3, "muni_area_km2")["code_muni"].tolist()
+        + pa_muni_cand["code_muni"].tolist()
+    )
+)
+probe_gdf = muni_gdf[muni_gdf["code_muni"].isin(probe_codes)].reset_index(drop=True)
+probe_fc = gdf_to_ee_fc(probe_gdf, ["code_muni"])
+probe_pa = clip_pa_for_batch(probe_gdf)
+probe_pa_img = (
+    gdf_to_ee_fc(probe_pa, ["creation_year"])
+    .reduceToImage(["creation_year"], ee.Reducer.min())
+    .unmask(9999)
+    .toInt16()
+    if not probe_pa.empty
+    else ee.Image.constant(9999).toInt16()
+)
+
+s0, s1, s_ref = state_img(YEARS[0]), state_img(YEARS[1]), state_img(ref_yr)
+pa_ref = probe_pa_img.lte(ref_yr)
+probe_stack = ee.Image.cat([
+    s0.eq(1).multiply(s1.eq(2)).rename("c_init"),
+    s1.eq(1).rename("undev_init"),
+    s_ref.eq(1).multiply(pa_ref).rename("p_ref"),
+    s_ref.eq(1).multiply(pa_ref.eq(0)).rename("u_ref"),
+    pa_ref.rename("pa_share_ref"),
+])
+pf_feats = probe_stack.reduceRegions(
+    collection=probe_fc, reducer=ee.Reducer.mean(), scale=30, tileScale=2
+).getInfo()["features"]
+
+pf_df = pd.DataFrame([
+    {
+        "code_muni": str(f["properties"]["code_muni"]).zfill(7),
+        "conv_86_km2": float(f["properties"].get("c_init") or 0.0),
+        "undev_86_km2": float(f["properties"].get("undev_init") or 0.0),
+        "up_ref_km2": float(f["properties"].get("p_ref") or 0.0),
+        "uu_ref_km2": float(f["properties"].get("u_ref") or 0.0),
+        "pa_gee_ref_km2": float(f["properties"].get("pa_share_ref") or 0.0),
+    }
+    for f in pf_feats
+]).merge(probe_gdf[["code_muni", "muni_area_km2"]], on="code_muni")
+
+for col in ["conv_86_km2", "undev_86_km2", "up_ref_km2", "uu_ref_km2", "pa_gee_ref_km2"]:
+    pf_df[col] = pf_df[col] * pf_df["muni_area_km2"]
+
+pf_df = pf_df.merge(
+    uc_panel_ref[uc_panel_ref["year"] == ref_yr][["code_muni", "uc_ti_area_km2"]],
+    on="code_muni",
+    how="left",
+)
+pa_row = pf_df[pf_df["uc_ti_area_km2"] > 20.0].iloc[0]
+pa_ratio = pa_row["pa_gee_ref_km2"] / pa_row["uc_ti_area_km2"]
+assert 0.95 <= pa_ratio <= 1.05, f"Pre-flight PA mismatch: GEE/uc-ti ratio = {pa_ratio:.4f}"
+assert pa_row["up_ref_km2"] <= pa_row["pa_gee_ref_km2"] + 1e-6
+
+print(f"Pre-flight PASSED in {time.time() - t_pf:.1f} s | PA raster / uc-ti ratio = {pa_ratio:.5f}")
+print(
+    pf_df[
+        ["code_muni", "muni_area_km2", "conv_86_km2", "undev_86_km2", "uc_ti_area_km2", "pa_gee_ref_km2", "up_ref_km2", "uu_ref_km2"]
+    ].round(3).to_string(index=False)
+)
+```
+
+---
+
+### 2. Extract 40-Year Stacked Binary Transitions & Pixel-Level Protected/Unprotected Stocks (1985–2024, 15 Study States)
+
+**Overview:**
+
+1. Enforce strict per-request timeouts (`130s` socket / `120s` GEE deadline), separate PA-free municipalities from PA-intersecting municipalities via spatial join (eliminating server-side PA rasterization for over half of the study sample), and pack deterministically Morton-ordered municipalities into **area-capped** spatial batches ($\le 12{,}000\text{ km}^2$ without PAs; $\le 8{,}000\text{ km}^2$ with PAs) while isolating large municipalities ($\ge 12{,}000\text{ km}^2$) into solo jobs and splitting mega-municipalities ($\ge 35{,}000\text{ km}^2$, i.e., Corumbá-MS) into 5-year sub-chunks.
+2. Run an immediate **2-job live smoke test** (one PA-containing regular batch on a full decade stack + the largest study-state municipality on a 5-year sub-stack) before starting the full extraction so you confirm throughput and worst-case stability within ~30–90 seconds.
+3. Interleave regular batches and solo large municipalities across `MAX_WORKERS = 10` threads, logging progress **every 10 jobs or 15 seconds** (plus immediate retry, split, or `tileScale` notices), appending every finished job to a crash-proof per-chunk JSONL checkpoint (`chunk_<decade>_checkpoint.jsonl`), verifying 100% municipality and band completeness, and writing atomic per-year CSVs (`mb_col11_fast_YYYY.csv` + `mb_col11_fast_stock_1985.csv`) to `data/raw/mapbiomas/cache_annual_15states/`.
+
+```{python}
+#| label: mapbiomas-gee-extract
+
+import json
+import socket
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+import ee
+import geopandas as gpd
+import numpy as np
+import pandas as pd
+
+# Enforce strict per-request timeout so no worker can silently hang
+socket.setdefaulttimeout(130)
+if hasattr(ee.data, "setDeadline"):
+    ee.data.setDeadline(120_000)  # 120s server-side deadline per GEE call
+
+# Tuned batching parameters (spatial Morton clustering + area caps prevent tile blowups)
+LARGE_SOLO_KM2 = 12000.0  # Munis >= 12,000 km2 run solo
+MEGA_MUNI_KM2 = 35000.0   # Munis >= 35,000 km2 auto-split into 5-year sub-chunks
+MAX_NOPA_BATCH_KM2 = 12000.0
+MAX_NOPA_BATCH_N = 45
+MAX_PA_BATCH_KM2 = 8000.0
+MAX_PA_BATCH_N = 30
+
+print_lock = threading.Lock()
+
+
+def log(msg: str) -> None:
+    with print_lock:
+        print(msg, flush=True)
+
+
+def morton_order(xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
+    """Compute 32-bit 2D Morton Z-order indices so adjacent rows form compact geographic clusters."""
+    x_norm = ((xs - xs.min()) / max(xs.max() - xs.min(), 1e-9) * 65535).astype(np.uint32)
+    y_norm = ((ys - ys.min()) / max(ys.max() - ys.min(), 1e-9) * 65535).astype(np.uint32)
+
+    def _part1by1(n: np.ndarray) -> np.ndarray:
+        n = (n | (n << np.uint32(8))) & np.uint32(0x00FF00FF)
+        n = (n | (n << np.uint32(4))) & np.uint32(0x0F0F0F0F)
+        n = (n | (n << np.uint32(2))) & np.uint32(0x33333333)
+        n = (n | (n << np.uint32(1))) & np.uint32(0x55555555)
+        return n
+
+    return _part1by1(x_norm) | (_part1by1(y_norm) << np.uint32(1))
+
+
+def pack_area_capped(
+    gdf: gpd.GeoDataFrame, max_area_km2: float, max_count: int
+) -> list[gpd.GeoDataFrame]:
+    """Greedily pack spatially-ordered municipalities into area-capped batches."""
+    batches: list[gpd.GeoDataFrame] = []
+    cur_idx: list[int] = []
+    cur_area = 0.0
+    for i, area in enumerate(gdf["muni_area_km2"].to_numpy()):
+        if cur_idx and (cur_area + area > max_area_km2 or len(cur_idx) >= max_count):
+            batches.append(gdf.iloc[cur_idx].reset_index(drop=True))
+            cur_idx = []
+            cur_area = 0.0
+        cur_idx.append(i)
+        cur_area += float(area)
+    if cur_idx:
+        batches.append(gdf.iloc[cur_idx].reset_index(drop=True))
+    return batches
+
+
+def clip_pa_subset(parent_pa: gpd.GeoDataFrame, sub_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    """Thread-safe local clip of a parent batch's PA GeoDataFrame when splitting batches."""
+    if parent_pa.empty:
+        return parent_pa
+    sub_geom = sub_gdf.geometry.union_all()
+    clipped = gpd.clip(parent_pa, sub_geom)
+    if clipped.empty:
+        return gpd.GeoDataFrame(columns=["creation_year", "geometry"], crs="EPSG:4326")
+    clipped["geometry"] = clipped["geometry"].make_valid().apply(extract_polygonal)
+    clipped = clipped[clipped["geometry"].notna() & ~clipped["geometry"].is_empty].reset_index(drop=True)
+    return clipped
+
+
+# 1. Identify PA-free vs PA-intersecting municipalities & build deterministic area-capped spatial batches
+t_prep = time.time()
+muni_work = muni_gdf.copy()
+bounds = muni_work.geometry.bounds
+cx = 0.5 * (bounds["minx"].to_numpy() + bounds["maxx"].to_numpy())
+cy = 0.5 * (bounds["miny"].to_numpy() + bounds["maxy"].to_numpy())
+muni_work["morton"] = morton_order(cx, cy)
+
+pa_hits = gpd.sjoin(
+    muni_work[["code_muni", "geometry"]],
+    pa_all_gdf[["geometry"]],
+    how="inner",
+    predicate="intersects",
+)
+pa_muni_codes = set(pa_hits["code_muni"].unique())
+muni_work["has_pa"] = muni_work["code_muni"].isin(pa_muni_codes)
+
+empty_pa = gpd.GeoDataFrame(columns=["creation_year", "geometry"], crs="EPSG:4326")
+
+solo_gdf = (
+    muni_work[muni_work["muni_area_km2"] >= LARGE_SOLO_KM2]
+    .sort_values(["muni_area_km2", "code_muni"], ascending=[False, True])
+    .reset_index(drop=True)
+)
+reg_nopa_gdf = (
+    muni_work[(muni_work["muni_area_km2"] < LARGE_SOLO_KM2) & (~muni_work["has_pa"])]
+    .sort_values(["morton", "code_muni"])
+    .reset_index(drop=True)
+)
+reg_pa_gdf = (
+    muni_work[(muni_work["muni_area_km2"] < LARGE_SOLO_KM2) & (muni_work["has_pa"])]
+    .sort_values(["morton", "code_muni"])
+    .reset_index(drop=True)
+)
+
+nopa_batches = pack_area_capped(reg_nopa_gdf, MAX_NOPA_BATCH_KM2, MAX_NOPA_BATCH_N)
+pa_batches = pack_area_capped(reg_pa_gdf, MAX_PA_BATCH_KM2, MAX_PA_BATCH_N)
+
+# Build base batch specs: (base_id, b_gdf, b_fc, b_pa, init_tile_scale, is_mega)
+regular_specs = []
+for i, b_gdf in enumerate(nopa_batches):
+    regular_specs.append((f"nopa_{i:03d}", b_gdf, gdf_to_ee_fc(b_gdf, ["code_muni"]), empty_pa, 2, False))
+for i, b_gdf in enumerate(pa_batches):
+    regular_specs.append((f"pa_{i:03d}", b_gdf, gdf_to_ee_fc(b_gdf, ["code_muni"]), clip_pa_for_batch(b_gdf), 2, False))
+
+solo_specs = []
+for i in range(len(solo_gdf)):
+    b_gdf = solo_gdf.iloc[i : i + 1].reset_index(drop=True)
+    code = b_gdf["code_muni"].iloc[0]
+    area = float(b_gdf["muni_area_km2"].iloc[0])
+    b_pa = clip_pa_for_batch(b_gdf) if bool(b_gdf["has_pa"].iloc[0]) else empty_pa
+    solo_specs.append((f"solo_{code}", b_gdf, gdf_to_ee_fc(b_gdf, ["code_muni"]), b_pa, 4, area >= MEGA_MUNI_KM2))
+
+# Interleave 1 solo large muni every 4 regular batches for smooth live progress & minimal tail stall
+base_specs = []
+r_idx, s_idx = 0, 0
+while r_idx < len(regular_specs) or s_idx < len(solo_specs):
+    for _ in range(4):
+        if r_idx < len(regular_specs):
+            base_specs.append(regular_specs[r_idx])
+            r_idx += 1
+    if s_idx < len(solo_specs):
+        base_specs.append(solo_specs[s_idx])
+        s_idx += 1
+
+log(
+    f"Prepared {len(base_specs)} area-capped batches in {time.time() - t_prep:.1f}s "
+    f"({len(nopa_batches)} PA-free [{len(reg_nopa_gdf)} munis] | "
+    f"{len(pa_batches)} PA-regular [{len(reg_pa_gdf)} munis] | "
+    f"{len(solo_specs)} solo large [{sum(x[5] for x in solo_specs)} mega split into 5y sub-chunks])"
+)
+
+# 2. Pre-build annual 3-state Byte images ONCE & define 4 decade chunks
+state_imgs = {yr: state_img(yr) for yr in YEARS}
+TRANS_YEARS = YEARS[1:]
+DECADE_CHUNKS = [
+    ("1985_1994", [y for y in TRANS_YEARS if y <= 1994], True),
+    ("1995_2004", [y for y in TRANS_YEARS if 1995 <= y <= 2004], False),
+    ("2005_2014", [y for y in TRANS_YEARS if 2005 <= y <= 2014], False),
+    ("2015_2024", [y for y in TRANS_YEARS if y >= 2015], False),
+]
+DECADE_CHUNKS = [c for c in DECADE_CHUNKS if c[1]]
+muni_area_df = muni_gdf[["code_muni", "muni_area_km2"]].copy()
+
+
+def build_chunk_stack(
+    job_years: list[int],
+    include_1985: bool,
+    pa_img: ee.Image | None,
+) -> tuple[ee.Image, list[str]]:
+    """Build multi-year binary 0/1 Byte stack for unweighted ee.Reducer.mean()."""
+    bands = []
+    band_names = []
+
+    if include_1985:
+        s85_nat = state_imgs[1985].eq(1)
+        if pa_img is not None:
+            pa85 = pa_img.lte(1985)
+            bands.append(s85_nat.multiply(pa85).rename("p_1985"))
+            bands.append(s85_nat.multiply(pa85.eq(0)).rename("u_1985"))
+            band_names.extend(["p_1985", "u_1985"])
+        else:
+            bands.append(s85_nat.rename("u_1985"))
+            band_names.append("u_1985")
+
+    for yr in job_years:
+        sp = state_imgs[yr - 1]
+        sc = state_imgs[yr]
+        sc_nat = sc.eq(1)
+
+        bands.append(sp.eq(1).multiply(sc.eq(2)).rename(f"c_{yr}"))
+        bands.append(sp.eq(2).multiply(sc_nat).rename(f"r_{yr}"))
+        band_names.extend([f"c_{yr}", f"r_{yr}"])
+
+        if pa_img is not None:
+            pa_t = pa_img.lte(yr)
+            bands.append(sc_nat.multiply(pa_t).rename(f"p_{yr}"))
+            bands.append(sc_nat.multiply(pa_t.eq(0)).rename(f"u_{yr}"))
+            band_names.extend([f"p_{yr}", f"u_{yr}"])
+        else:
+            bands.append(sc_nat.rename(f"u_{yr}"))
+            band_names.append(f"u_{yr}")
+
+    return ee.Image.cat(bands), band_names
+
+
+def _run_mean_reduce(
+    fc: ee.FeatureCollection,
+    pa_gdf: gpd.GeoDataFrame,
+    job_years: list[int],
+    include_1985: bool,
+    tile_scale: int,
+) -> dict[str, dict[str, float]]:
+    """Execute one GEE binary mean() reduction and return {code_muni: {band: share}}."""
+    yr_max = max(job_years) if job_years else 1985
+    pa_active = pa_gdf[pa_gdf["creation_year"] <= yr_max] if not pa_gdf.empty else pa_gdf
+    pa_img = (
+        gdf_to_ee_fc(pa_active, ["creation_year"])
+        .reduceToImage(["creation_year"], ee.Reducer.min())
+        .unmask(9999)
+        .toInt16()
+        if not pa_active.empty
+        else None
+    )
+
+    stack, band_names = build_chunk_stack(job_years, include_1985, pa_img)
+    reduced = stack.reduceRegions(
+        collection=fc,
+        reducer=ee.Reducer.mean(),
+        scale=30,
+        tileScale=tile_scale,
+    )
+    feats = reduced.getInfo()["features"]
+
+    out: dict[str, dict[str, float]] = {}
+    single_band = len(band_names) == 1
+    for f in feats:
+        props = f["properties"]
+        code = str(props["code_muni"]).zfill(7)
+        rec: dict[str, float] = {}
+        for b in band_names:
+            val = props.get("mean") if (single_band and b not in props) else props.get(b)
+            rec[b] = float(val) if val is not None else 0.0
+        # Explicitly zero out p_* when no active PA existed in this batch/decade
+        if pa_img is None:
+            if include_1985:
+                rec["p_1985"] = 0.0
+            for yr in job_years:
+                rec[f"p_{yr}"] = 0.0
+        out[code] = rec
+    return out
+
+
+def merge_nested(target: dict[str, dict[str, float]], src: dict[str, dict[str, float]]) -> None:
+    """Safely merge band dicts per municipality without overwriting earlier sub-chunks."""
+    for code, vals in src.items():
+        target.setdefault(code, {}).update(vals)
+
+
+def extract_job(
+    job_id: str,
+    sub_gdf: gpd.GeoDataFrame,
+    fc: ee.FeatureCollection,
+    pa_gdf: gpd.GeoDataFrame,
+    job_years: list[int],
+    include_1985: bool,
+    tile_scale: int,
+) -> tuple[str, dict[str, dict[str, float]]]:
+    """Smart fault-tolerant runner: immediate split on deadline/timeout/payload, tileScale bump on OOM."""
+    last_err = None
+    err_kind = "other"
+
+    for attempt in range(MAX_TRANSIENT_RETRIES):
+        try:
+            res = _run_mean_reduce(fc, pa_gdf, job_years, include_1985, tile_scale)
+            return job_id, res
+        except Exception as exc:
+            last_err = exc
+            msg = str(exc).lower()
+            if any(k in msg for k in ("memory", "too many pixels", "out of memory")):
+                err_kind = "memory"
+                break
+            if any(k in msg for k in ("deadline", "timed out", "timeout", "payload", "too large", "413", "504")):
+                err_kind = "timeout"
+                break
+            # Transient rate-limit / network error: backoff and retry
+            wait_s = 3 * (2 ** attempt)
+            log(f"    [retry {attempt + 1}/{MAX_TRANSIENT_RETRIES}] {job_id}: {str(exc)[:90]} (sleep {wait_s}s)")
+            time.sleep(wait_s)
+
+    # Fallback 1: split multi-municipality batch in half
+    if len(sub_gdf) > 1:
+        mid = len(sub_gdf) // 2
+        log(f"    [split-muni] {job_id} ({len(sub_gdf)} munis, {err_kind}) -> {mid}+{len(sub_gdf) - mid}")
+        l_gdf = sub_gdf.iloc[:mid].reset_index(drop=True)
+        r_gdf = sub_gdf.iloc[mid:].reset_index(drop=True)
+        _, l_res = extract_job(
+            f"{job_id}a", l_gdf, gdf_to_ee_fc(l_gdf, ["code_muni"]), clip_pa_subset(pa_gdf, l_gdf),
+            job_years, include_1985, tile_scale,
+        )
+        _, r_res = extract_job(
+            f"{job_id}b", r_gdf, gdf_to_ee_fc(r_gdf, ["code_muni"]), clip_pa_subset(pa_gdf, r_gdf),
+            job_years, include_1985, tile_scale,
+        )
+        merge_nested(l_res, r_res)
+        return job_id, l_res
+
+    # Fallback 2 (solo muni): OOM -> bump tileScale first; timeout -> split years first
+    if err_kind == "memory" and tile_scale < 16:
+        new_ts = min(tile_scale * 2, 16)
+        log(f"    [tileScale] {job_id}: {tile_scale} -> {new_ts} (memory)")
+        return extract_job(job_id, sub_gdf, fc, pa_gdf, job_years, include_1985, new_ts)
+
+    if len(job_years) > 1:
+        mid_y = len(job_years) // 2
+        log(f"    [split-yrs] {job_id} ({len(job_years)}y, {err_kind}) -> {mid_y}y+{len(job_years) - mid_y}y")
+        _, l_res = extract_job(f"{job_id}_y1", sub_gdf, fc, pa_gdf, job_years[:mid_y], include_1985, tile_scale)
+        _, r_res = extract_job(f"{job_id}_y2", sub_gdf, fc, pa_gdf, job_years[mid_y:], False, tile_scale)
+        merge_nested(l_res, r_res)
+        return job_id, l_res
+
+    if tile_scale < 16:
+        new_ts = min(tile_scale * 2, 16)
+        log(f"    [tileScale] {job_id}: {tile_scale} -> {new_ts} ({err_kind})")
+        return extract_job(job_id, sub_gdf, fc, pa_gdf, job_years, include_1985, new_ts)
+
+    code = sub_gdf["code_muni"].iloc[0]
+    raise RuntimeError(f"GEE extraction failed for {job_id} (code_muni={code}, yrs={job_years}): {last_err}") from last_err
+
+
+def save_atomic_csv(df: pd.DataFrame, dest: Path) -> None:
+    part = dest.with_suffix(".csv.part")
+    df.to_csv(part, index=False)
+    part.replace(dest)
+
+
+# 3. Immediate 2-job live smoke test (1 PA-containing regular batch + largest study-state muni)
+log("\n=== Running 2-job speed & worst-case smoke test ===")
+sm_chunk_years, sm_inc85 = DECADE_CHUNKS[0][1], DECADE_CHUNKS[0][2]
+sm_reg_spec = next((s for s in regular_specs if s[0].startswith("pa_")), regular_specs[0])
+
+t_sm1 = time.time()
+_, sm1 = extract_job(
+    f"smoke_{sm_reg_spec[0]}", sm_reg_spec[1], sm_reg_spec[2], sm_reg_spec[3],
+    sm_chunk_years, sm_inc85, sm_reg_spec[4],
+)
+assert len(sm1) == len(sm_reg_spec[1]), f"Smoke test 1 count mismatch: {len(sm1)} vs {len(sm_reg_spec[1])}"
+log(
+    f"  Smoke test 1 ({sm_reg_spec[0]}, {len(sm1)} munis, {len(sm_chunk_years)}y stack): "
+    f"PASSED in {time.time() - t_sm1:.1f}s"
+)
+
+if solo_specs:
+    t_sm2 = time.time()
+    largest_spec = solo_specs[0]  # Largest muni in the 15 study states (Corumba-MS)
+    sm_mega_years = sm_chunk_years[: max(1, len(sm_chunk_years) // 2)]
+    _, sm2 = extract_job(
+        f"smoke_{largest_spec[0]}", largest_spec[1], largest_spec[2], largest_spec[3],
+        sm_mega_years, sm_inc85, largest_spec[4],
+    )
+    assert len(sm2) == 1, f"Smoke test 2 count mismatch: {len(sm2)}"
+    log(
+        f"  Smoke test 2 (largest muni {largest_spec[0]}, {len(sm_mega_years)}y stack): "
+        f"PASSED in {time.time() - t_sm2:.1f}s"
+    )
+
+
+# 4. Run all 4 decade chunks with crash-proof per-job JSONL checkpoints & frequent live updates
+t_all = time.time()
+for c_idx, (chunk_label, chunk_years, include_1985) in enumerate(DECADE_CHUNKS, 1):
+    needed_files = [CACHE_DIR / f"mb_col11_fast_{yr}.csv" for yr in chunk_years]
+    if include_1985:
+        needed_files.append(CACHE_DIR / "mb_col11_fast_stock_1985.csv")
+
+    if all(p.exists() for p in needed_files) and not FORCE_REEXTRACT:
+        log(f"Skipping completed chunk {chunk_label} ({c_idx}/{len(DECADE_CHUNKS)}).")
+        continue
+
+    ckpt_path = CACHE_DIR / f"chunk_{chunk_label}_checkpoint.jsonl"
+    if FORCE_REEXTRACT and ckpt_path.exists():
+        ckpt_path.unlink()
+
+    # Expand base_specs into chunk jobs (mega-munis split into 2 x 5-year sub-jobs)
+    chunk_jobs = []
+    mid_c = len(chunk_years) // 2
+    for base_id, b_gdf, b_fc, b_pa, init_ts, is_mega in base_specs:
+        if is_mega and len(chunk_years) > 5:
+            chunk_jobs.append((f"{base_id}_h1", b_gdf, b_fc, b_pa, chunk_years[:mid_c], include_1985, init_ts))
+            chunk_jobs.append((f"{base_id}_h2", b_gdf, b_fc, b_pa, chunk_years[mid_c:], False, init_ts))
+        else:
+            chunk_jobs.append((base_id, b_gdf, b_fc, b_pa, chunk_years, include_1985, init_ts))
+
+    # Reload any already-completed jobs from JSONL checkpoint (tolerant of truncated crash lines)
+    chunk_results: dict[str, dict[str, float]] = {}
+    done_ids: set[str] = set()
+    if ckpt_path.exists():
+        with ckpt_path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                done_ids.add(rec["job_id"])
+                merge_nested(chunk_results, rec["res"])
+
+    pending_jobs = [j for j in chunk_jobs if j[0] not in done_ids]
+    log(
+        f"\n=== Chunk {chunk_label} ({c_idx}/{len(DECADE_CHUNKS)}): "
+        f"{len(pending_jobs)} pending / {len(chunk_jobs)} total jobs ({len(done_ids)} resumed) ==="
+    )
+
+    t0 = time.time()
+    last_print = t0
+    done_now = 0
+
+    if pending_jobs:
+        with ckpt_path.open("a", encoding="utf-8") as ckpt_fh:
+            with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+                futs = [
+                    pool.submit(extract_job, jid, b_gdf, b_fc, b_pa, j_yrs, j_inc85, j_ts)
+                    for jid, b_gdf, b_fc, b_pa, j_yrs, j_inc85, j_ts in pending_jobs
+                ]
+                for fut in as_completed(futs):
+                    jid, res = fut.result()
+                    merge_nested(chunk_results, res)
+                    _ = ckpt_fh.write(json.dumps({"job_id": jid, "res": res}) + "\n")
+                    ckpt_fh.flush()
+
+                    done_now += 1
+                    now = time.time()
+                    if (
+                        done_now <= 3
+                        or done_now % 10 == 0
+                        or (now - last_print) >= 15.0
+                        or done_now == len(pending_jobs)
+                    ):
+                        elapsed = now - t0
+                        rate = done_now / max(elapsed, 0.1)
+                        rem = (len(pending_jobs) - done_now) / max(rate, 1e-6)
+                        log(
+                            f"  [{chunk_label}] {len(done_ids) + done_now:3d}/{len(chunk_jobs)} jobs "
+                            f"| elapsed={elapsed:5.1f}s | chunk ETA~{rem:4.0f}s ({rem / 60:.1f}m)"
+                        )
+                        last_print = now
+
+    # Verify 100% municipality & band completeness before exporting CSVs
+    expected_bands = (["p_1985", "u_1985"] if include_1985 else []) + [
+        f"{p}_{yr}" for yr in chunk_years for p in ("c", "r", "p", "u")
+    ]
+    res_df = pd.DataFrame.from_dict(chunk_results, orient="index")
+    res_df.index.name = "code_muni"
+    res_df = muni_area_df.merge(res_df.reset_index(), on="code_muni", how="left")
+    assert len(res_df) == len(muni_area_df), f"Chunk {chunk_label} row mismatch: {len(res_df)}"
+    missing_cols = [c for c in expected_bands if c not in res_df.columns]
+    assert not missing_cols, f"Chunk {chunk_label} missing band columns: {missing_cols}"
+    null_cells = int(res_df[expected_bands].isna().sum().sum())
+    assert null_cells == 0, f"Chunk {chunk_label} has {null_cells} unexpected NaN cells"
+
+    if include_1985:
+        p85 = res_df["p_1985"].clip(0.0, 1.0)
+        u85 = res_df["u_1985"].clip(0.0, 1.0)
+        tot85 = (p85 + u85).clip(0.0, 1.0)
+        s85_df = pd.DataFrame({
+            "year": 1985,
+            "code_muni": res_df["code_muni"],
+            "muni_area_km2": res_df["muni_area_km2"],
+            "u_protected_share": p85,
+            "u_unprotected_share": u85,
+            "u_protected_km2": p85 * res_df["muni_area_km2"],
+            "u_unprotected_km2": u85 * res_df["muni_area_km2"],
+            "undeveloped_total_km2": tot85 * res_df["muni_area_km2"],
+        }).sort_values("code_muni").reset_index(drop=True)
+        save_atomic_csv(s85_df, CACHE_DIR / "mb_col11_fast_stock_1985.csv")
+
+    for yr in chunk_years:
+        c_sh = res_df[f"c_{yr}"].clip(0.0, 1.0)
+        r_sh = res_df[f"r_{yr}"].clip(0.0, 1.0)
+        p_sh = res_df[f"p_{yr}"].clip(0.0, 1.0)
+        u_sh = res_df[f"u_{yr}"].clip(0.0, 1.0)
+        tot_sh = (p_sh + u_sh).clip(0.0, 1.0)
+        area = res_df["muni_area_km2"]
+
+        yr_df = pd.DataFrame({
+            "year": yr,
+            "code_muni": res_df["code_muni"],
+            "muni_area_km2": area,
+            "conversion_km2": c_sh * area,
+            "regrowth_km2": r_sh * area,
+            "delta_l_share": c_sh,
+            "u_protected_share": p_sh,
+            "u_unprotected_share": u_sh,
+            "u_protected_km2": p_sh * area,
+            "u_unprotected_km2": u_sh * area,
+            "undeveloped_total_km2": tot_sh * area,
+        }).sort_values("code_muni").reset_index(drop=True)
+
+        save_atomic_csv(yr_df, CACHE_DIR / f"mb_col11_fast_{yr}.csv")
+        log(
+            f"  Saved {yr} | conv={yr_df['conversion_km2'].sum():8.1f} km2 | "
+            f"regrowth={yr_df['regrowth_km2'].sum():8.1f} km2 | "
+            f"u^P={yr_df['u_protected_km2'].sum():9.0f} km2 | "
+            f"u^U={yr_df['u_unprotected_km2'].sum():9.0f} km2"
+        )
+
+    log(f"Chunk {chunk_label} finished in {(time.time() - t0) / 60:.2f} min.")
+
+log(f"\nAll 40 years extracted cleanly in {(time.time() - t_all) / 60:.1f} min.")
+```
+
+---
+
+### 3. Assemble Clean Land Use Panels, Pixel-Level Protected/Unprotected Lags, & Audit (15 Study States)
+
+**Overview:**
+
+1. Load all 39 cached annual transition CSVs (`1986–2024`) plus `mb_col11_fast_stock_1985.csv` from `data/raw/mapbiomas/cache_annual_15states/`, verify balanced 15-state municipal panel completeness with zero missing values, and export `data/clean/br_mapbiomas_transitions_muni_annual.csv`.
+2. Combine the exact 30m pixel-level `u_protected_km2` ($u^P_{i,t}$) and `u_unprotected_km2` ($u^U_{i,t}$) stocks across `1985–2024` with `uc_ti_area_km2` from `data/clean/br_uc_ti_muni_annual.csv`, construct explicit year-keyed `year - 1` lags (both $\text{km}^2$ and municipal shares), assert zero missing lags for `year >= 1986`, export `data/clean/br_mapbiomas_undeveloped_land_muni_annual.csv`, and print a PA-reconciliation and year-by-year conversion audit.
+
+```{r}
+#| label: mapbiomas-assemble-audit
+
+Sys.setenv(TZ = "UTC")
+
+# Configuration
+CACHE_DIR <- "data/raw/mapbiomas/cache_annual_15states"
+CLEAN_DIR <- "data/clean"
+dir.create(CLEAN_DIR, recursive = TRUE, showWarnings = FALSE)
+YEARS <- 1985L:2024L
+TRANS_YEARS <- YEARS[-1L]
+STUDY_UF_CODES <- c("21", "23", "24", "25", "26", "27", "28", "29", "31", "32", "33", "41", "42", "43", "50")
+
+stock_1985_file <- file.path(CACHE_DIR, "mb_col11_fast_stock_1985.csv")
+cache_files <- file.path(CACHE_DIR, sprintf("mb_col11_fast_%d.csv", TRANS_YEARS))
+missing_cache <- c(stock_1985_file, cache_files)[!file.exists(c(stock_1985_file, cache_files))]
+if (length(missing_cache) > 0L) {
+  stop("Missing ", length(missing_cache), " cached CSVs in ", CACHE_DIR, "; run mapbiomas-gee-extract first.")
+}
+
+all_trans <- read_csv(
+  cache_files,
+  col_types = cols(code_muni = col_character(), year = col_integer(), .default = col_double())
+) |>
+  arrange(year, code_muni)
+
+stock_1985 <- read_csv(
+  stock_1985_file,
+  col_types = cols(code_muni = col_character(), year = col_integer(), .default = col_double())
+)
+
+n_study_munis <- n_distinct(stock_1985$code_muni)
+observed_ufs <- sort(unique(substr(stock_1985$code_muni, 1L, 2L)))
+
+# 1. Verify balanced 15-state panel & export gross land-use conversion panel (1986–2024)
+transitions_clean <- all_trans |>
+  select(year, code_muni, muni_area_km2, conversion_km2, regrowth_km2, delta_l_share)
+
+stopifnot(
+  identical(observed_ufs, sort(STUDY_UF_CODES)),
+  nrow(transitions_clean) == length(TRANS_YEARS) * n_study_munis,
+  n_distinct(transitions_clean$code_muni) == n_study_munis,
+  sum(is.na(transitions_clean)) == 0L
+)
+
+out_trans <- file.path(CLEAN_DIR, "br_mapbiomas_transitions_muni_annual.csv")
+write_csv(transitions_clean, out_trans)
+cat(
+  "Saved:", out_trans,
+  "| rows =", nrow(transitions_clean),
+  "| study munis =", n_study_munis, "\n"
+)
+
+# 2. Build 1985–2024 pixel-level undeveloped land panel (u^P, u^U) + explicit (year - 1) lags
+uc_path <- file.path(CLEAN_DIR, "br_uc_ti_muni_annual.csv")
+if (!file.exists(uc_path)) {
+  stop("Missing ", uc_path, " — run uc-ti-clean before assembling u^P and u^U.")
+}
+uc_panel <- read_csv(
+  uc_path,
+  col_types = cols(code_muni = col_character(), year = col_integer(), .default = col_double())
+) |>
+  select(year, code_muni, uc_ti_area_km2)
+
+undev_base <- bind_rows(
+  stock_1985,
+  all_trans |>
+    select(
+      year, code_muni, muni_area_km2,
+      u_protected_share, u_unprotected_share,
+      u_protected_km2, u_unprotected_km2, undeveloped_total_km2
+    )
+) |>
+  left_join(uc_panel, by = c("year", "code_muni")) |>
+  mutate(uc_ti_area_km2 = replace_na(uc_ti_area_km2, 0.0))
+
+# Explicit year-keyed lag (immune to missing-year index shifts)
+undev_lags <- undev_base |>
+  transmute(
+    year = year + 1L,
+    code_muni,
+    u_protected_lag1_km2 = u_protected_km2,
+    u_unprotected_lag1_km2 = u_unprotected_km2,
+    u_protected_lag1_share = u_protected_share,
+    u_unprotected_lag1_share = u_unprotected_share
+  )
+
+undev_panel <- undev_base |>
+  left_join(undev_lags, by = c("year", "code_muni")) |>
+  arrange(year, code_muni)
+
+stopifnot(
+  nrow(undev_panel) == length(YEARS) * n_study_munis,
+  n_distinct(undev_panel$code_muni) == n_study_munis,
+  sum(is.na(undev_panel$u_protected_lag1_km2[undev_panel$year >= 1986L])) == 0L,
+  sum(is.na(undev_panel$u_unprotected_lag1_km2[undev_panel$year >= 1986L])) == 0L
+)
+
+out_undev <- file.path(CLEAN_DIR, "br_mapbiomas_undeveloped_land_muni_annual.csv")
+write_csv(undev_panel, out_undev)
+cat("Saved:", out_undev, "| rows =", nrow(undev_panel), "\n")
+
+# 3. Audit: pixel-level u^P vs total PA area (shows developed/water share inside PAs)
+pa_audit <- undev_panel |>
+  filter(year == max(YEARS), uc_ti_area_km2 > 0) |>
+  summarise(
+    munis_with_pa = n(),
+    total_pa_km2 = round(sum(uc_ti_area_km2), 1),
+    total_u_prot_km2 = round(sum(u_protected_km2), 1),
+    pct_pa_undeveloped = round(100 * sum(u_protected_km2) / sum(uc_ti_area_km2), 2),
+    max_excess_over_pa_km2 = round(max(pmax(u_protected_km2 - uc_ti_area_km2, 0)), 3)
+  )
+cat("\n=== 2024 PIXEL-LEVEL PA RECONCILIATION (15 STUDY STATES) ===\n")
+print(pa_audit)
+
+# 4. Year-by-year conversion & stock audit
+audit <- transitions_clean |>
+  left_join(
+    undev_panel |> select(year, code_muni, u_protected_km2, u_unprotected_km2),
+    by = c("year", "code_muni")
+  ) |>
+  group_by(year) |>
+  summarise(
+    munis = n_distinct(code_muni),
+    total_conv_km2 = round(sum(conversion_km2), 1),
+    total_regrowth_km2 = round(sum(regrowth_km2), 1),
+    total_u_prot_km2 = round(sum(u_protected_km2), 0),
+    total_u_unprot_km2 = round(sum(u_unprotected_km2), 0),
+    .groups = "drop"
+  )
+cat("\n=== YEAR-BY-YEAR AUDIT (MAPBIOMAS GROSS CONVERSION & PIXEL-LEVEL STOCKS, 1986–2024) ===\n")
+print(tail(audit, 15))
+```
+
+---
+
+### 4. Audit & Patch GEE Spherical Polygon-Winding Artifacts in Protected Undeveloped Stocks ($u^P, u^U$)
+
+**Overview:**
+
+1. Scan the assembled 40-year panel (`data/clean/br_mapbiomas_undeveloped_land_muni_annual.csv`) for two signatures of Google Earth Engine's spherical `reduceToImage` polygon-winding artifact: (a) protected undeveloped area exceeding total PA area (`u_protected_km2 - uc_ti_area_km2 > 1 km²` and `> 0.5%` of municipal area) and (b) artificial jumps in `u_protected_km2` at decade-chunk boundaries (`1995`, `2005`, `2015`) that do not match `uc_ti_area_km2` changes.
+2. Re-extract **only** the flagged municipalities (~0.75% of the 15-state sample) on the standard GEE endpoint using un-dissolved, RFC-7946-oriented (`orient(..., sign=1.0)`), planar (`geodesic=False, evenOdd=True`) Protected Area polygons clipped individually to each municipality—leaving `br_mapbiomas_transitions_muni_annual.csv` untouched since gross conversion never uses the PA raster.
+3. Patch `u_protected_*`, `u_unprotected_*`, and `undeveloped_total_km2` in place, recompute explicit year-keyed `(year - 1)` lags across the entire balanced panel, write the updated CSV atomically, and print a global post-patch reconciliation audit.
+
+```{python}
+#| label: mapbiomas-patch-pa-winding
+
+import os
+import re
+import socket
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+import ee
+import geopandas as gpd
+import numpy as np
+import pandas as pd
+from shapely import make_valid
+from shapely.geometry import GeometryCollection, MultiPolygon, Polygon
+from shapely.geometry.polygon import orient
+
+socket.setdefaulttimeout(130)
+
+PROJECT_ID = os.environ.get("GCP_PROJECT_ID", "econ526")
+CLEAN_DIR = Path("data/clean")
+PA_RAW_DIR = Path("data/raw/protected_areas")
+UNDEV_PATH = CLEAN_DIR / "br_mapbiomas_undeveloped_land_muni_annual.csv"
+
+# 1. Initialize GEE Standard Endpoint
+ee.Initialize(project=PROJECT_ID, opt_url="https://earthengine.googleapis.com")
+if hasattr(ee.data, "setDeadline"):
+    ee.data.setDeadline(120_000)
+
+mb_img = ee.Image(
+    "projects/mapbiomas-public/assets/brazil/lulc/collection11/mapbiomas_brazil_collection11_coverage_v3"
+)
+NAT_VEG_CODES = [3, 4, 5, 6, 7, 11, 12, 13, 29, 32, 49, 50, 77, 84]
+ANTHROPIC_CODES = [
+    9, 15, 18, 19, 20, 21, 24, 25, 30,
+    35, 36, 39, 40, 41, 46, 47, 48, 62, 75, 91,
+]
+FROM_CODES = NAT_VEG_CODES + ANTHROPIC_CODES
+TO_CODES = [1] * len(NAT_VEG_CODES) + [2] * len(ANTHROPIC_CODES)
+
+YEARS = list(range(1985, 2025))
+YEAR_CHUNKS = [
+    list(range(1985, 1995)),
+    list(range(1995, 2005)),
+    list(range(2005, 2015)),
+    list(range(2015, 2025)),
+]
+
+# 2. Scan full 1985–2024 panel for over-painted u^P OR decade-boundary PA jumps
+undev_df = pd.read_csv(UNDEV_PATH, dtype={"code_muni": str})
+undev_df["code_muni"] = undev_df["code_muni"].str.zfill(7)
+undev_df = undev_df.sort_values(["code_muni", "year"]).reset_index(drop=True)
+n_expected_rows = len(undev_df)
+
+excess = undev_df["u_protected_km2"] - undev_df["uc_ti_area_km2"]
+cond_excess = (excess > 1.0) & ((excess / undev_df["muni_area_km2"]) > 0.005)
+
+d_up = undev_df.groupby("code_muni")["u_protected_km2"].diff().fillna(0.0)
+d_pa = undev_df.groupby("code_muni")["uc_ti_area_km2"].diff().fillna(0.0)
+cond_boundary = (
+    undev_df["year"].isin([1995, 2005, 2015])
+    & (d_up.abs() > 2.0)
+    & ((d_up - d_pa).abs() > 0.01 * undev_df["muni_area_km2"])
+)
+
+flagged_codes = sorted(undev_df.loc[cond_excess | cond_boundary, "code_muni"].unique().tolist())
+print(f"Flagged {len(flagged_codes)} municipalities for planar/oriented PA re-extraction.")
+
+if not flagged_codes:
+    print("No anomalies detected; nothing to patch.")
+else:
+    def extract_polys(geom) -> list[Polygon]:
+        if geom is None or geom.is_empty:
+            return []
+        if isinstance(geom, Polygon):
+            return [geom] if geom.area > 1e-10 else []
+        if isinstance(geom, MultiPolygon):
+            return [g for g in geom.geoms if isinstance(g, Polygon) and not g.is_empty and g.area > 1e-10]
+        if isinstance(geom, GeometryCollection):
+            out = []
+            for g in geom.geoms:
+                out.extend(extract_polys(g))
+            return out
+        return []
+
+    def poly_to_rings(poly: Polygon) -> list:
+        p = orient(poly, sign=1.0)  # CCW exterior, CW holes
+        rings = [[[float(c[0]), float(c[1])] for c in p.exterior.coords]]
+        for hole in p.interiors:
+            rings.append([[float(c[0]), float(c[1])] for c in hole.coords])
+        return rings
+
+    def geom_to_ee_planar(geom) -> ee.Geometry:
+        polys = extract_polys(geom)
+        if len(polys) == 1:
+            return ee.Geometry.Polygon(poly_to_rings(polys[0]), geodesic=False, evenOdd=True)
+        return ee.Geometry.MultiPolygon([poly_to_rings(p) for p in polys], geodesic=False, evenOdd=True)
+
+    # 3. Load flagged municipalities & raw PAs (no dissolve; planar orientation enforced)
+    muni_sub = gpd.read_file(CLEAN_DIR / "br_municipalities_2025_epsg4326.gpkg")[
+        ["code_muni", "muni_area_km2", "geometry"]
+    ]
+    muni_sub["code_muni"] = muni_sub["code_muni"].astype(str).str.zfill(7)
+    muni_sub = muni_sub[muni_sub["code_muni"].isin(flagged_codes)].to_crs(epsg=4326).copy()
+    muni_sub["geometry"] = muni_sub["geometry"].simplify(0.0001, preserve_topology=True).make_valid()
+
+    pa_files = sorted(PA_RAW_DIR.glob("*.gpkg")) + sorted(PA_RAW_DIR.glob("*.shp"))
+    uc_file = next(p for p in pa_files if re.search(r"(cnuc|conserv|(^|[_-])uc([_-]|\.|$))", p.name, re.I))
+    ti_files = [p for p in pa_files if re.search(r"(funai|indig|(^|[_-])ti([_-]|\.|$))", p.name, re.I)]
+
+    uc_raw = gpd.read_file(uc_file)
+    yr_cols = [c for c in uc_raw.columns if re.search(r"(creation|cria|year|ano|date)", c, re.I)]
+    uc_yr_col = next((c for c in yr_cols if re.search(r"(creation|cria)", c, re.I)), yr_cols[0])
+    uc_df = uc_raw[[uc_yr_col, "geometry"]].copy()
+    uc_df["creation_year"] = uc_df[uc_yr_col].apply(
+        lambda v: int(m.group(1)) if pd.notna(v) and (m := re.search(r"(1[789]\d{2}|20\d{2})", str(v))) else np.nan
+    )
+    uc_df = uc_df.dropna(subset=["creation_year"]).copy()
+    uc_df["creation_year"] = uc_df["creation_year"].astype(int).clip(lower=1985)
+    uc_df = uc_df[uc_df["creation_year"] <= max(YEARS)][["creation_year", "geometry"]].to_crs(epsg=4326)
+
+    pa_parts = [uc_df]
+    if ti_files:
+        ti_df = gpd.read_file(ti_files[0])[["geometry"]].to_crs(epsg=4326).copy()
+        ti_df["creation_year"] = 1985
+        pa_parts.append(ti_df[["creation_year", "geometry"]])
+    pa_all = gpd.GeoDataFrame(pd.concat(pa_parts, ignore_index=True), crs="EPSG:4326")
+    pa_all["geometry"] = pa_all["geometry"].make_valid()
+    _ = pa_all.sindex
+
+    nat_imgs = {
+        yr: mb_img.select(f"classification_{yr}").remap(FROM_CODES, TO_CODES, defaultValue=0).unmask(0).eq(1).toUint8()
+        for yr in YEARS
+    }
+
+    def patch_one_muni(row) -> tuple[str, dict[int, tuple[float, float]]]:
+        code = row["code_muni"]
+        m_geom = row["geometry"]
+        m_fc = ee.FeatureCollection([ee.Feature(geom_to_ee_planar(m_geom), {"code_muni": code})])
+
+        # Clip intersecting PAs to this single municipality & explode into individual oriented planar polygons
+        cand_idx = pa_all.sindex.query(m_geom, predicate="intersects")
+        pa_feats_by_yr: list[tuple[int, ee.Feature]] = []
+        if len(cand_idx) > 0:
+            sub_pa = gpd.clip(pa_all.iloc[cand_idx], m_geom)
+            for _, pr in sub_pa.iterrows():
+                cy = int(pr["creation_year"])
+                g_clean = make_valid(pr["geometry"].simplify(0.0001, preserve_topology=True))
+                for poly in extract_polys(g_clean):
+                    pa_feats_by_yr.append(
+                        (
+                            cy,
+                            ee.Feature(
+                                ee.Geometry.Polygon(poly_to_rings(poly), geodesic=False, evenOdd=True),
+                                {"creation_year": cy},
+                            ),
+                        )
+                    )
+
+        out_yr: dict[int, tuple[float, float]] = {}
+        for yrs in YEAR_CHUNKS:
+            yr_max = max(yrs)
+            active_feats = [f for cy, f in pa_feats_by_yr if cy <= yr_max]
+            pa_img = (
+                ee.FeatureCollection(active_feats).reduceToImage(["creation_year"], ee.Reducer.min()).unmask(9999).toInt16()
+                if active_feats
+                else None
+            )
+            bands = []
+            for yr in yrs:
+                sn = nat_imgs[yr]
+                if pa_img is not None:
+                    pa_t = pa_img.lte(yr)
+                    bands.append(sn.multiply(pa_t).rename(f"p_{yr}"))
+                    bands.append(sn.multiply(pa_t.eq(0)).rename(f"u_{yr}"))
+                else:
+                    bands.append(sn.rename(f"u_{yr}"))
+
+            props = (
+                ee.Image.cat(bands)
+                .reduceRegions(collection=m_fc, reducer=ee.Reducer.mean(), scale=30, tileScale=2)
+                .getInfo()["features"][0]["properties"]
+            )
+            for yr in yrs:
+                p_sh = float(props.get(f"p_{yr}") or 0.0) if pa_img is not None else 0.0
+                u_sh = float(props.get(f"u_{yr}") or 0.0)
+                out_yr[yr] = (min(max(p_sh, 0.0), 1.0), min(max(u_sh, 0.0), 1.0))
+        return code, out_yr
+
+    t0 = time.time()
+    patched_map: dict[str, dict[int, tuple[float, float]]] = {}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futs = [pool.submit(patch_one_muni, r) for _, r in muni_sub.iterrows()]
+        for fut in as_completed(futs):
+            code, yr_dict = fut.result()
+            patched_map[code] = yr_dict
+    print(f"Re-extracted {len(patched_map)} municipalities cleanly in {time.time() - t0:.1f}s.")
+
+    # 4. Patch undev_df in place & recompute exact (year - 1) lags
+    patch_rows = [
+        {"code_muni": code, "year": yr, "p_new": p_sh, "u_new": u_sh}
+        for code, ydict in patched_map.items()
+        for yr, (p_sh, u_sh) in ydict.items()
+    ]
+    patch_df = pd.DataFrame(patch_rows)
+    undev_df = undev_df.merge(patch_df, on=["code_muni", "year"], how="left")
+    mask = undev_df["p_new"].notna()
+
+    undev_df.loc[mask, "u_protected_share"] = undev_df.loc[mask, "p_new"]
+    undev_df.loc[mask, "u_unprotected_share"] = undev_df.loc[mask, "u_new"]
+    undev_df.loc[mask, "u_protected_km2"] = undev_df.loc[mask, "p_new"] * undev_df.loc[mask, "muni_area_km2"]
+    undev_df.loc[mask, "u_unprotected_km2"] = undev_df.loc[mask, "u_new"] * undev_df.loc[mask, "muni_area_km2"]
+    undev_df.loc[mask, "undeveloped_total_km2"] = (
+        (undev_df.loc[mask, "p_new"] + undev_df.loc[mask, "u_new"]).clip(0.0, 1.0)
+        * undev_df.loc[mask, "muni_area_km2"]
+    )
+    undev_df = undev_df.drop(columns=["p_new", "u_new"])
+
+    # Recompute explicit year-keyed lags across entire panel
+    lag_cols = [
+        "u_protected_lag1_km2", "u_unprotected_lag1_km2",
+        "u_protected_lag1_share", "u_unprotected_lag1_share",
+    ]
+    undev_df = undev_df.drop(columns=[c for c in lag_cols if c in undev_df.columns])
+    lags = undev_df[
+        ["year", "code_muni", "u_protected_km2", "u_unprotected_km2", "u_protected_share", "u_unprotected_share"]
+    ].copy()
+    lags["year"] = lags["year"] + 1
+    lags = lags.rename(columns={
+        "u_protected_km2": "u_protected_lag1_km2",
+        "u_unprotected_km2": "u_unprotected_lag1_km2",
+        "u_protected_share": "u_protected_lag1_share",
+        "u_unprotected_share": "u_unprotected_lag1_share",
+    })
+    undev_df = undev_df.merge(lags, on=["year", "code_muni"], how="left").sort_values(["year", "code_muni"]).reset_index(drop=True)
+
+    assert len(undev_df) == n_expected_rows, f"Unexpected row count: {len(undev_df)} vs {n_expected_rows}"
+    assert undev_df.loc[undev_df["year"] >= 1986, lag_cols].isna().sum().sum() == 0, "Missing lag values!"
+
+    tmp_path = UNDEV_PATH.with_suffix(".csv.part")
+    undev_df.to_csv(tmp_path, index=False)
+    tmp_path.replace(UNDEV_PATH)
+
+    # 5. Post-patch verification audit
+    new_excess = (undev_df["u_protected_km2"] - undev_df["uc_ti_area_km2"]).clip(lower=0.0)
+    print(f"\nPatched & saved: {UNDEV_PATH}")
+    print(f"  Global max(u^P - uc_ti) across ALL {len(undev_df):,} rows: {new_excess.max():.3f} km2")
+    print("\n=== POST-PATCH SPOT CHECK (4 PREVIOUSLY ANOMALOUS MUNIS) ===")
+    spot = undev_df[
+        undev_df["code_muni"].isin(["3136702", "3300803", "4127601", "4205803"])
+        & undev_df["year"].isin([1989, 1990, 1997, 1998, 2004, 2005, 2014, 2015, 2024])
+    ][["code_muni", "year", "uc_ti_area_km2", "u_protected_km2", "u_unprotected_km2"]].sort_values(["code_muni", "year"])
+    print(spot.round(2).to_string(index=False))
+```

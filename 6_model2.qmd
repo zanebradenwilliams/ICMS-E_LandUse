@@ -1,0 +1,1030 @@
+---
+title: "6. Model Specification 2 — Enactment Effect Staggered DiD (With Pre-Treatment UCs)"
+author: "Zane Williams"
+format: html
+execute:
+  eval: false
+---
+
+# 6. Model Specification 2 — Enactment Effect Staggered DiD (With Pre-Treatment UCs)
+
+This notebook estimates **Specification 2** of the empirical strategy: the **enactment effect** of Ecological ICMS (ICMS-E) adoption on annual natural-vegetation-to-anthropic land cover conversion ($\Delta L_{i,t}$, expressed in percentage points of municipal area) among municipalities that **already held at least one Conservation Unit (UC) prior to enactment**.
+
+Using Callaway & Sant'Anna (2021) staggered difference-in-differences (`did::att_gt()`, unconditional `xformla = ~ 1`, universal base period $t = g - 1$, never-treated control group, event-study window $t - g \in [-6, +12]$ aligned with Specification 1), this notebook:
+
+1. Tracks descriptive **UC land cover share over time (`1991–2024`)** among municipalities that already held at least one Conservation Unit in 1991 (**Figure S2.0**).
+2. Estimates the pooled enactment effect across the **6 core ICMS-E states** (`PR, MG, RS, PE, MS, RJ`) versus the **8 non-Amazon never-treated control states** (`SC, ES, BA, AL, SE, PB, RN, MA`) on both the **Full Sample** and the **Border-Unchanged (1980–2025)** companion panel (**Figure S2.1**).
+3. Runs the **Ceará Placebo** test (`CE` enacted 2008, baseline 2006; UCs excluded from CE's ICMS-E formula) on both Full and Border-Unchanged panels (**Figure S2.2**).
+4. Computes **pooled 2 $\times$ 2 baseline heterogeneity quadrants** (Baseline UC Share $\times$ Baseline Real ICMS Production, defined within eligible municipalities across the 6 core states and matched controls) and estimates Callaway & Sant'Anna ATTs and dynamic event studies for each quadrant on both Full and Border-Unchanged panels (**Figure S2.3**).
+5. Estimates **state-by-state 2 $\times$ 2 heterogeneity** using `spec2_did_state_by_state_grouped.csv` (`group4_arm_icms`) as a cross-state robustness check (**Figure S2.4**).
+6. Exports publication-ready `.png` and vector `.pdf` figures, standalone `*_caption.tex` notes, and `booktabs` LaTeX summary tables to `output/figures/` and `output/tables/`.
+
+**Reproducibility note:** This notebook runs entirely in R using the finalized panels in `data/analysis/` produced by `3_final_data_harmonization.qmd`. All random-seed bootstrap draws (`SEED <- 20260401L`, matching Notebook 5) are fixed for exact reproducibility.
+
+---
+
+## 1. Setup, Theme, & Helper Functions
+
+**Overview:**
+
+1. Load `tidyverse`, `did`, `scales`, `knitr`, and `patchwork`.
+2. Define standardized `data/analysis/`, `output/figures/`, and `output/tables/` paths, the 6-color forest-green/burnt-orange palette (`PAL`), and the finalized `theme_icmse()` plotting theme.
+3. Register reusable helpers for Callaway & Sant'Anna estimation (`run_cs_did()`), pre-trend Wald $p$-values, dual `.png`/`.pdf` saving (`save_fig()`), and `booktabs` LaTeX table formatting.
+
+```{r}
+#| label: spec2-setup
+#| message: false
+#| warning: false
+
+library(tidyverse)
+library(did)
+library(scales)
+library(knitr)
+library(patchwork)
+
+# Reproducibility seed for Callaway & Sant'Anna multiplier bootstrap (aligned with Notebook 5)
+SEED <- 20260401L
+set.seed(SEED)
+
+# Directories (aligned with Notebooks 3–5)
+ANALYSIS_DIR <- file.path("data", "analysis")
+FIG_DIR      <- file.path("output", "figures")
+TAB_DIR      <- file.path("output", "tables")
+dir.create(FIG_DIR, recursive = TRUE, showWarnings = FALSE)
+dir.create(TAB_DIR, recursive = TRUE, showWarnings = FALSE)
+
+# Estimation window & event-study bounds (aligned with Notebook 5: [-6, +12])
+YEAR_MIN    <- 1986L
+YEAR_MAX    <- 2024L
+ES_MIN      <- -6L
+ES_MAX      <- 12L
+BOOT_ITERS  <- 1000L
+
+# Finalized 6-color palette (green = ICMS-E, orange = No ICMS-E)
+PAL <- c(
+  primary_dark    = "#0C1E14",
+  primary         = "#1A3E28",
+  primary_light   = "#508858",
+  secondary_dark  = "#8C3A0E",
+  secondary       = "#C95C1D",
+  secondary_light = "#FFB48B"
+)
+
+# Finalized paper theme (aligned with Notebooks 4 & 5)
+theme_icmse <- function(base_size = 11) {
+  theme_minimal(base_size = base_size) +
+    theme(
+      plot.title         = element_text(face = "bold", size = base_size + 1.5, color = "#111827", margin = margin(b = 6)),
+      plot.subtitle      = element_blank(),
+      plot.caption       = element_blank(),
+      axis.title         = element_text(color = "#111827", size = base_size),
+      axis.text          = element_text(color = "#1F2937", size = base_size - 1),
+      axis.line          = element_line(color = "#000000", linewidth = 0.55),
+      axis.ticks         = element_line(color = "#000000", linewidth = 0.45),
+      axis.ticks.length  = unit(0.14, "cm"),
+      panel.grid.major.y = element_line(color = "#CBD5E1", linetype = "longdash", linewidth = 0.40),
+      panel.grid.major.x = element_blank(),
+      panel.grid.minor   = element_blank(),
+      legend.position    = "bottom",
+      legend.title       = element_blank(),
+      legend.key         = element_rect(fill = "transparent", color = NA),
+      legend.background  = element_rect(fill = "transparent", color = NA),
+      legend.box.margin  = margin(t = 2, r = 0, b = 0, l = 0),
+      strip.background   = element_blank(),
+      strip.text         = element_text(face = "bold", color = "#111827", size = base_size)
+    )
+}
+
+# Dual PNG + vector PDF exporter
+save_fig <- function(plot_obj, stem, width = 8.5, height = 4.8, dpi = 320) {
+  ggsave(file.path(FIG_DIR, paste0(stem, ".png")), plot = plot_obj, width = width, height = height, dpi = dpi, bg = "white")
+  ggsave(file.path(FIG_DIR, paste0(stem, ".pdf")), plot = plot_obj, width = width, height = height, device = cairo_pdf, bg = "white")
+  invisible(stem)
+}
+
+# Standardized Callaway & Sant'Anna (2021) runner
+run_cs_did <- function(df, label = "Spec 2", min_e = ES_MIN, max_e = ES_MAX, biters = BOOT_ITERS, seed = SEED) {
+  set.seed(seed)
+
+  est_df <- df |>
+    mutate(
+      id_muni    = as.integer(code_muni),
+      g_cohort   = if_else(treated == 1L, as.integer(enact_year), 0L),
+      delta_l_pp = 100 * as.numeric(delta_l_share)
+    ) |>
+    filter(is.finite(delta_l_pp), !is.na(g_cohort))
+
+  n_treat_muni <- n_distinct(est_df$id_muni[est_df$g_cohort > 0L])
+  n_ctrl_muni  <- n_distinct(est_df$id_muni[est_df$g_cohort == 0L])
+  n_obs        <- nrow(est_df)
+
+  att_gt_obj <- did::att_gt(
+    yname         = "delta_l_pp",
+    tname         = "year",
+    idname        = "id_muni",
+    gname         = "g_cohort",
+    xformla       = ~ 1,
+    data          = est_df,
+    panel         = TRUE,
+    control_group = "nevertreated",
+    base_period   = "universal",
+    est_method    = "dr",
+    bstrap        = TRUE,
+    cband         = TRUE,
+    biters        = biters,
+    clustervars   = "id_muni",
+    print_details = FALSE
+  )
+
+  agg_simple <- did::aggte(att_gt_obj, type = "simple", na.rm = TRUE)
+  agg_group  <- did::aggte(att_gt_obj, type = "group",  na.rm = TRUE)
+  agg_dyn    <- did::aggte(att_gt_obj, type = "dynamic", min_e = min_e, max_e = max_e, na.rm = TRUE)
+
+  # Pre-trend joint test p-value from att_gt
+  pre_pval <- suppressWarnings(as.numeric(att_gt_obj$Wpval))
+  if (length(pre_pval) == 0L || !is.finite(pre_pval)) pre_pval <- NA_real_
+
+  es_tbl <- tibble(
+    spec       = label,
+    event_t    = agg_dyn$egt,
+    att        = agg_dyn$att.egt,
+    se         = agg_dyn$se.egt,
+    crit_val   = agg_dyn$crit.val.egt,
+    ci_lo_pt   = att - 1.96 * se,
+    ci_hi_pt   = att + 1.96 * se,
+    ci_lo_unif = att - crit_val * se,
+    ci_hi_unif = att + crit_val * se
+  )
+
+  # Anchor universal reference period t = -1 at exactly 0 if omitted or NA
+  if (!(-1L %in% es_tbl$event_t)) {
+    es_tbl <- bind_rows(
+      es_tbl,
+      tibble(spec = label, event_t = -1L, att = 0, se = 0, crit_val = 0,
+             ci_lo_pt = 0, ci_hi_pt = 0, ci_lo_unif = 0, ci_hi_unif = 0)
+    ) |> arrange(event_t)
+  } else {
+    es_tbl <- es_tbl |>
+      mutate(across(c(att, se, ci_lo_pt, ci_hi_pt, ci_lo_unif, ci_hi_unif),
+                    ~ if_else(event_t == -1L, 0, .x)))
+  }
+
+  es_tbl <- es_tbl |>
+    mutate(
+      period_type = factor(
+        if_else(event_t < 0L, "Pre-treatment", "Post-treatment"),
+        levels = c("Pre-treatment", "Post-treatment")
+      )
+    )
+
+  summary_row <- tibble(
+    specification = label,
+    att_pp        = as.numeric(agg_simple$overall.att),
+    se_pp         = as.numeric(agg_simple$overall.se),
+    p_value       = 2 * pnorm(-abs(att_pp / se_pp)),
+    ci_lo_pp      = att_pp - 1.96 * se_pp,
+    ci_hi_pp      = att_pp + 1.96 * se_pp,
+    pretrend_pval = pre_pval,
+    n_treated     = n_treat_muni,
+    n_control     = n_ctrl_muni,
+    n_obs         = n_obs
+  )
+
+  group_tbl <- tibble(
+    specification = label,
+    g_cohort      = agg_group$egt,
+    att_pp        = agg_group$att.egt,
+    se_pp         = agg_group$se.egt,
+    p_value       = 2 * pnorm(-abs(att_pp / se_pp)),
+    ci_lo_pp      = att_pp - 1.96 * se_pp,
+    ci_hi_pp      = att_pp + 1.96 * se_pp
+  )
+
+  list(
+    att_gt  = att_gt_obj,
+    simple  = agg_simple,
+    group   = agg_group,
+    dynamic = agg_dyn,
+    summary = summary_row,
+    cohorts = group_tbl,
+    es      = es_tbl
+  )
+}
+
+fmt_stars <- function(p) {
+  case_when(
+    is.na(p)  ~ "",
+    p < 0.01  ~ "***",
+    p < 0.05  ~ "**",
+    p < 0.10  ~ "*",
+    TRUE      ~ ""
+  )
+}
+```
+
+---
+
+## 2. Data Loading, Sample Verification, & Pooled 2 $\times$ 2 Quadrant Construction
+
+**Overview:**
+
+1. Load `state_institutional_classification.csv` and all Specification 2 analysis panels from `data/analysis/` using `guess_max = Inf`.
+2. Verify 15-state Collection 11 scope (zero `AM`/`RR` rows, exact treated/control counts, MG enactment year = `1997`).
+3. Construct **pooled 2 $\times$ 2 baseline heterogeneity quadrants** directly on `spec2_did_with_uc_main_6states.csv` and `spec2_did_with_uc_main_6states_unchanged.csv` using eligible municipalities' predetermined baseline UC area share (`uc_all_share`) and baseline real ICMS production (`icms_real_2025_brl`), splitting strictly within each arm (treated vs. control) so all four quadrants remain balanced across both Full and Border-Unchanged samples.
+
+```{r}
+#| label: spec2-load-samples
+
+state_class <- read_csv(
+  file.path(ANALYSIS_DIR, "state_institutional_classification.csv"),
+  show_col_types = FALSE, guess_max = Inf
+)
+
+df_spec2_main <- read_csv(
+  file.path(ANALYSIS_DIR, "spec2_did_with_uc_main_6states.csv"),
+  show_col_types = FALSE, guess_max = Inf
+)
+df_spec2_main_unch <- read_csv(
+  file.path(ANALYSIS_DIR, "spec2_did_with_uc_main_6states_unchanged.csv"),
+  show_col_types = FALSE, guess_max = Inf
+)
+df_spec2_ce <- read_csv(
+  file.path(ANALYSIS_DIR, "spec2_did_with_uc_placebo_ce.csv"),
+  show_col_types = FALSE, guess_max = Inf
+)
+df_spec2_ce_unch <- read_csv(
+  file.path(ANALYSIS_DIR, "spec2_did_with_uc_placebo_ce_unchanged.csv"),
+  show_col_types = FALSE, guess_max = Inf
+)
+df_spec2_sbs <- read_csv(
+  file.path(ANALYSIS_DIR, "spec2_did_state_by_state_grouped.csv"),
+  show_col_types = FALSE, guess_max = Inf
+)
+
+# Scope integrity checks
+stopifnot(
+  !any(df_spec2_main$uf %in% c("AM", "RR")),
+  !any(df_spec2_ce$uf %in% c("AM", "RR")),
+  state_class$enact_year[state_class$uf == "MG"] == 1997L
+)
+
+# Cohort state lookup from state_institutional_classification.csv
+cohort_labels <- state_class |>
+  filter(has_raw_icms_e_data == 1L | is_placebo_ce == 1L) |>
+  transmute(
+    g_cohort    = as.integer(enact_year),
+    uf          = uf,
+    cohort_name = paste0(uf, " (", enact_year, ")")
+  )
+
+# Helper: attach pooled 2x2 baseline quadrants (Baseline UC Share x Baseline Real ICMS)
+add_pooled_quadrants <- function(df) {
+  base_uc <- df |>
+    mutate(target_yr = if_else(treated == 1L, as.integer(baseline_year), 1990L)) |>
+    filter(year == target_yr) |>
+    select(code_muni, treated, base_uc_share = uc_all_share)
+
+  base_icms <- df |>
+    mutate(target_yr = if_else(treated == 1L, as.integer(baseline_year), 1990L)) |>
+    filter(is.finite(icms_real_2025_brl), year <= target_yr + 1L) |>
+    mutate(yr_dist = abs(year - target_yr)) |>
+    arrange(code_muni, yr_dist, desc(year)) |>
+    group_by(code_muni) |>
+    slice(1L) |>
+    ungroup() |>
+    select(code_muni, base_icms_brl = icms_real_2025_brl)
+
+  muni_quad <- base_uc |>
+    left_join(base_icms, by = "code_muni") |>
+    group_by(treated) |>
+    mutate(
+      med_uc   = median(base_uc_share, na.rm = TRUE),
+      med_icms = median(base_icms_brl, na.rm = TRUE),
+      uc_tier  = if_else(base_uc_share >= med_uc, "High UC", "Low UC"),
+      pr_tier  = if_else(base_icms_brl >= med_icms, "High Production", "Low Production"),
+      quadrant = if_else(
+        is.na(base_uc_share) | is.na(base_icms_brl),
+        NA_character_,
+        paste0(uc_tier, " / ", pr_tier)
+      )
+    ) |>
+    ungroup() |>
+    select(code_muni, base_uc_share, base_icms_brl, uc_tier, pr_tier, quadrant)
+
+  df |> left_join(muni_quad, by = "code_muni")
+}
+
+df_spec2_main      <- add_pooled_quadrants(df_spec2_main)
+df_spec2_main_unch <- add_pooled_quadrants(df_spec2_main_unch)
+
+# Print sample & quadrant balance audit
+cat("=== SPEC 2 SAMPLE COUNTS ===\n")
+sample_audit <- tribble(
+  ~sample,                        ~n_treated,                                                   ~n_control,                                                   ~n_obs,
+  "Main 6 States (Full)",         n_distinct(df_spec2_main$code_muni[df_spec2_main$treated == 1L]),           n_distinct(df_spec2_main$code_muni[df_spec2_main$treated == 0L]),           nrow(df_spec2_main),
+  "Main 6 States (Unchanged)",    n_distinct(df_spec2_main_unch$code_muni[df_spec2_main_unch$treated == 1L]), n_distinct(df_spec2_main_unch$code_muni[df_spec2_main_unch$treated == 0L]), nrow(df_spec2_main_unch),
+  "Ceará Placebo (Full)",         n_distinct(df_spec2_ce$code_muni[df_spec2_ce$treated == 1L]),               n_distinct(df_spec2_ce$code_muni[df_spec2_ce$treated == 0L]),               nrow(df_spec2_ce),
+  "Ceará Placebo (Unchanged)",    n_distinct(df_spec2_ce_unch$code_muni[df_spec2_ce_unch$treated == 1L]),     n_distinct(df_spec2_ce_unch$code_muni[df_spec2_ce_unch$treated == 0L]),     nrow(df_spec2_ce_unch)
+)
+print(sample_audit)
+
+cat("\n=== POOLED 2x2 QUADRANT BALANCE (FULL SAMPLE) ===\n")
+df_spec2_main |>
+  distinct(code_muni, treated, quadrant) |>
+  count(quadrant, treated) |>
+  pivot_wider(names_from = treated, values_from = n, names_prefix = "treated_") |>
+  print()
+
+cat("\n=== POOLED 2x2 QUADRANT BALANCE (UNCHANGED 1980–2025) ===\n")
+df_spec2_main_unch |>
+  distinct(code_muni, treated, quadrant) |>
+  count(quadrant, treated) |>
+  pivot_wider(names_from = treated, values_from = n, names_prefix = "treated_") |>
+  print()
+```
+
+---
+
+## 3. Figure S2.0 — Intensive-Margin UC Land Cover Share Over Time (1991 With-UC Cohort)
+
+**Overview:**
+
+1. Load `data/analysis/master_muni_year_panel_1986_2024.csv` and restrict symmetrically to municipalities in the six core ICMS-E states (`has_raw_icms_e_data == 1L`) and eight non-Amazon never-treated control states (`is_never_treated_control == 1L`) that already held at least one Conservation Unit in 1991 (`uc_all_area_km2 > 0`).
+2. Track annual mean UC land cover share (`100 * uc_all_share`) from `1991` through `2024` separately for ICMS-E (green) and never-treated control states (orange) with 95% confidence bands and vertical state ICMS-E enactment-year markers.
+3. Export `output/tables/spec2_uc_share_1991_cohort.csv` and `output/figures/fig_spec2_0_uc_share_trends.*` plus `_caption.tex`.
+
+```{r}
+#| label: spec2-fig0-uc-share-trends
+#| fig-width: 8.5
+#| fig-height: 5.0
+
+master_uc_1991 <- read_csv(
+  file.path(ANALYSIS_DIR, "master_muni_year_panel_1986_2024.csv"),
+  col_select = c(
+    code_muni, uf, year, has_raw_icms_e_data, is_never_treated_control,
+    uc_all_area_km2, uc_all_share
+  ),
+  show_col_types = FALSE, guess_max = Inf
+) |>
+  filter(has_raw_icms_e_data == 1L | is_never_treated_control == 1L)
+
+cohort_1991_with_uc <- master_uc_1991 |>
+  filter(year == 1991L, uc_all_area_km2 > 0) |>
+  distinct(code_muni, has_raw_icms_e_data)
+
+n_tr_1991 <- sum(cohort_1991_with_uc$has_raw_icms_e_data == 1L)
+n_ct_1991 <- sum(cohort_1991_with_uc$has_raw_icms_e_data == 0L)
+
+uc_share_trends <- master_uc_1991 |>
+  semi_join(cohort_1991_with_uc, by = "code_muni") |>
+  filter(year >= 1991L, year <= YEAR_MAX, is.finite(uc_all_share)) |>
+  mutate(
+    arm = if_else(has_raw_icms_e_data == 1L, "ICMS-E", "No ICMS-E")
+  ) |>
+  group_by(year, arm) |>
+  summarise(
+    n_munis       = n(),
+    mean_uc_pct   = 100 * mean(uc_all_share),
+    se_uc_pct     = if_else(n_munis > 1L, 100 * sd(uc_all_share) / sqrt(n_munis), 0),
+    ci_lo         = pmax(0, mean_uc_pct - 1.96 * se_uc_pct),
+    ci_hi         = pmin(100, mean_uc_pct + 1.96 * se_uc_pct),
+    .groups       = "drop"
+  ) |>
+  mutate(
+    line_key = arm,
+    ci_key   = paste0(arm, " 95% CI")
+  )
+
+write_csv(uc_share_trends, file.path(TAB_DIR, "spec2_uc_share_1991_cohort.csv"))
+
+adopt_lines_s2 <- state_class |>
+  filter(has_raw_icms_e_data == 1L) |>
+  select(uf, enact_year) |>
+  arrange(enact_year) |>
+  mutate(
+    x_lbl     = enact_year + 0.16,
+    vline_key = "State ICMS-E adoption year"
+  )
+
+y_max_s20 <- max(uc_share_trends$ci_hi, na.rm = TRUE)
+y_top_s20 <- ceiling(y_max_s20 * 1.12 / 5) * 5
+
+leg_order_s20 <- c("ICMS-E", "ICMS-E 95% CI", "No ICMS-E", "No ICMS-E 95% CI")
+
+fig_s2_0 <- ggplot(uc_share_trends, aes(x = year)) +
+  geom_vline(
+    data = adopt_lines_s2,
+    aes(xintercept = enact_year, linetype = vline_key),
+    color = "#595959", linewidth = 0.45,
+    inherit.aes = FALSE
+  ) +
+  geom_ribbon(
+    aes(ymin = ci_lo, ymax = ci_hi, fill = ci_key, group = arm),
+    alpha = 0.28, color = NA
+  ) +
+  geom_line(
+    aes(y = mean_uc_pct, color = line_key, group = arm),
+    linewidth = 1.00
+  ) +
+  geom_point(
+    aes(y = mean_uc_pct, color = line_key, group = arm),
+    size = 1.65
+  ) +
+  geom_text(
+    data = adopt_lines_s2,
+    aes(x = x_lbl, y = y_top_s20 * 0.96, label = uf),
+    angle = 45, hjust = 0, vjust = 1,
+    color = "#404040", size = 2.4, fontface = "bold",
+    inherit.aes = FALSE
+  ) +
+  scale_color_manual(
+    name     = NULL,
+    limits   = leg_order_s20,
+    breaks   = leg_order_s20,
+    drop     = FALSE,
+    na.value = "transparent",
+    values   = c(
+      "ICMS-E"           = PAL[["primary"]],
+      "ICMS-E 95% CI"    = "transparent",
+      "No ICMS-E"        = PAL[["secondary"]],
+      "No ICMS-E 95% CI" = "transparent"
+    )
+  ) +
+  scale_fill_manual(
+    name     = NULL,
+    limits   = leg_order_s20,
+    breaks   = leg_order_s20,
+    drop     = FALSE,
+    na.value = "transparent",
+    values   = c(
+      "ICMS-E"           = "transparent",
+      "ICMS-E 95% CI"    = PAL[["primary_light"]],
+      "No ICMS-E"        = "transparent",
+      "No ICMS-E 95% CI" = PAL[["secondary_light"]]
+    )
+  ) +
+  scale_linetype_manual(
+    name   = NULL,
+    values = c("State ICMS-E adoption year" = "solid")
+  ) +
+  scale_x_continuous(
+    breaks = seq(1990, 2025, by = 5L),
+    expand = expansion(mult = c(0.02, 0.02))
+  ) +
+  scale_y_continuous(
+    limits = c(0, y_top_s20),
+    expand = expansion(mult = c(0, 0.02)),
+    labels = function(x) paste0(x, "%")
+  ) +
+  guides(
+    color    = guide_legend(nrow = 2, byrow = FALSE, order = 1),
+    fill     = guide_legend(nrow = 2, byrow = FALSE, order = 1),
+    linetype = guide_legend(ncol = 1, order = 2)
+  ) +
+  labs(
+    title    = "Conservation Unit Land Cover Share Over Time (1991 With-UC Cohort)",
+    subtitle = NULL,
+    x        = "Year",
+    y        = "Mean Conservation Unit Share (% of Municipal Area)",
+    caption  = NULL
+  ) +
+  theme_icmse() +
+  theme(
+    legend.box           = "horizontal",
+    legend.justification = "center",
+    legend.box.just      = "center",
+    legend.spacing.x     = unit(18, "pt"),
+    legend.key.spacing.x = unit(18, "pt"),
+    legend.key.spacing.y = unit(4, "pt")
+  )
+
+save_fig(fig_s2_0, "fig_spec2_0_uc_share_trends", width = 8.5, height = 5.0)
+
+fig_s2_0_caption <- c(
+  "\\par\\vspace{0.35em}",
+  "\\begin{minipage}{\\linewidth}",
+  "\\footnotesize",
+  paste0(
+    "\\textit{Notes:} Lines plot unweighted annual municipal means of Conservation Unit (UC) land cover share ",
+    "(percentage of total municipal area) from 1991 to 2024 among municipalities that already held at least one ",
+    "Conservation Unit in 1991 across the six core ICMS-E states (", scales::comma(n_tr_1991),
+    " municipalities) and eight non-Amazon never-treated control states (", scales::comma(n_ct_1991),
+    " municipalities). Shaded ribbons denote 95\\% confidence intervals; solid grey vertical lines mark legal ",
+    "ICMS-E adoption years (PR: 1992, MG: 1997, RS: 1998, PE: 2001, MS: 2002, RJ: 2009). ",
+    "Protected area polygons are dissolved annually from the CNUC (March 2025 snapshot) and intersected with ",
+    "IBGE (2025) municipal boundaries via \\texttt{geobr} \\citep{pereira_geobr_2024}."
+  ),
+  "\\end{minipage}"
+)
+writeLines(fig_s2_0_caption, file.path(FIG_DIR, "fig_spec2_0_uc_share_trends_caption.tex"))
+
+fig_s2_0
+```
+
+---
+
+## 4. Pooled Callaway & Sant'Anna Estimation & Ceará Placebo
+
+**Overview:**
+
+1. Estimate Specification 2 via `run_cs_did()` on:
+   - Main 6 Core States (Full Sample)
+   - Main 6 Core States (Border-Unchanged 1980–2025)
+   - Ceará Placebo (Full Sample)
+   - Ceará Placebo (Border-Unchanged 1980–2025)
+2. Export the main ATT summary table (`tab_spec2_att_summary.csv` and `.tex`) and the cohort-specific ATT table (`tab_spec2_cohort_att.csv` and `.tex`).
+
+```{r}
+#| label: spec2-estimate-pooled
+
+res_main_full <- run_cs_did(df_spec2_main,      "2A: Full Sample")
+res_main_unch <- run_cs_did(df_spec2_main_unch, "2B: Unchanged 1980-2025")
+res_ce_full   <- run_cs_did(df_spec2_ce,        "2C: Ceará Placebo (Full)")
+res_ce_unch   <- run_cs_did(df_spec2_ce_unch,   "2D: Ceará Placebo (Unchanged 1980-2025)")
+
+# 1. Pooled ATT summary table
+spec2_att_summary <- bind_rows(
+  res_main_full$summary,
+  res_main_unch$summary,
+  res_ce_full$summary,
+  res_ce_unch$summary
+)
+
+write_csv(spec2_att_summary, file.path(TAB_DIR, "tab_spec2_att_summary.csv"))
+
+spec2_att_tex <- spec2_att_summary |>
+  transmute(
+    Specification   = specification,
+    `ATT (pp)`      = paste0(sprintf("%.4f", att_pp), fmt_stars(p_value)),
+    `SE (pp)`       = sprintf("(%.4f)", se_pp),
+    `95% CI`        = sprintf("[%.4f, %.4f]", ci_lo_pp, ci_hi_pp),
+    `Pre-Trend p`   = if_else(is.na(pretrend_pval), "--", sprintf("%.3f", pretrend_pval)),
+    `Treated Munis` = scales::comma(n_treated),
+    `Control Munis` = scales::comma(n_control),
+    `Obs.`          = scales::comma(n_obs)
+  ) |>
+  knitr::kable(format = "latex", booktabs = TRUE, align = "lccccrrr",
+               caption = "Specification 2 (With Pre-Treatment UCs): Pooled Callaway \\& Sant'Anna ATT Estimates")
+
+writeLines(as.character(spec2_att_tex), file.path(TAB_DIR, "tab_spec2_att_summary.tex"))
+
+# 2. Cohort-specific ATT table (Full vs. Unchanged, plus Ceará Placebo)
+spec2_cohort_tbl <- bind_rows(
+  res_main_full$cohorts |> mutate(sample = "Full"),
+  res_main_unch$cohorts |> mutate(sample = "Unchanged"),
+  res_ce_full$cohorts   |> mutate(sample = "Full (Placebo)"),
+  res_ce_unch$cohorts   |> mutate(sample = "Unchanged (Placebo)")
+) |>
+  left_join(cohort_labels, by = "g_cohort") |>
+  select(sample, cohort_name, g_cohort, att_pp, se_pp, p_value, ci_lo_pp, ci_hi_pp) |>
+  arrange(sample, g_cohort)
+
+write_csv(spec2_cohort_tbl, file.path(TAB_DIR, "tab_spec2_cohort_att.csv"))
+
+spec2_cohort_tex <- spec2_cohort_tbl |>
+  transmute(
+    Sample     = sample,
+    Cohort     = cohort_name,
+    `ATT (pp)` = paste0(sprintf("%.4f", att_pp), fmt_stars(p_value)),
+    `SE (pp)`  = sprintf("(%.4f)", se_pp),
+    `95% CI`   = sprintf("[%.4f, %.4f]", ci_lo_pp, ci_hi_pp)
+  ) |>
+  knitr::kable(format = "latex", booktabs = TRUE, align = "llccc",
+               caption = "Specification 2: Cohort-Specific Callaway \\& Sant'Anna ATT Estimates by Adopting State")
+
+writeLines(as.character(spec2_cohort_tex), file.path(TAB_DIR, "tab_spec2_cohort_att.tex"))
+
+cat("=== SPEC 2 POOLED ATT SUMMARY ===\n")
+print(spec2_att_summary, width = Inf)
+cat("\n=== SPEC 2 COHORT ATT SUMMARY ===\n")
+print(spec2_cohort_tbl, width = Inf)
+```
+
+---
+
+## 5. Figure S2.1 — Main Pooled Event Study (Split Panels: Full vs. Unchanged Borders)
+
+**Overview:**
+
+1. Stack dynamic event-time ATTs ($t - g \in [-6, +12]$, anchored at $t - g = -1$) vertically into two separate panels (`2A: Full Sample` on top, `2B: Unchanged 1980-2025` on bottom) on a **shared y-axis** (`scales = "fixed"`), matching Figure S1.1 directly.
+2. Plot pointwise 95% CI error bars (`geom_errorbar`) with pre-treatment (`PAL[["primary_light"]]`) vs. post-treatment (`PAL[["primary"]]`) coloring and vertical enactment reference line at `xintercept = -0.5`, and export `.png`, `.pdf`, and `fig_spec2_1_event_study_main_caption.tex`.
+
+```{r}
+#| label: spec2-fig1-event-study
+#| fig-width: 9.0
+#| fig-height: 7.2
+
+es_main_plot <- bind_rows(
+  res_main_full$es,
+  res_main_unch$es
+) |>
+  mutate(
+    spec = factor(spec, levels = c("2A: Full Sample", "2B: Unchanged 1980-2025"))
+  )
+
+fig_s2_1 <- ggplot(es_main_plot, aes(x = event_t, y = att)) +
+  geom_hline(yintercept = 0, linetype = "solid", color = "#000000", linewidth = 0.50) +
+  geom_vline(xintercept = -0.5, linetype = "solid", color = "#595959", linewidth = 0.55) +
+  geom_errorbar(
+    aes(ymin = ci_lo_pt, ymax = ci_hi_pt, color = period_type),
+    width = 0.22, linewidth = 0.55
+  ) +
+  geom_line(color = PAL[["primary_dark"]], linewidth = 0.55, alpha = 0.70) +
+  geom_point(aes(color = period_type), size = 2.2) +
+  facet_wrap(~ spec, ncol = 1, scales = "fixed") +
+  scale_color_manual(
+    values = c("Pre-treatment" = PAL[["primary_light"]], "Post-treatment" = PAL[["primary"]])
+  ) +
+  scale_x_continuous(breaks = seq(ES_MIN, ES_MAX, by = 2L)) +
+  labs(
+    title    = "Specification 2: Dynamic Event-Study ATTs (With Pre-Treatment UCs)",
+    subtitle = NULL,
+    x        = expression("Event Time Relative to ICMS-E Enactment (" * italic(t) - italic(g) * ", Years)"),
+    y        = "ATT on Annual Land Use Conversion (pp)",
+    caption  = NULL
+  ) +
+  theme_icmse()
+
+save_fig(fig_s2_1, "fig_spec2_1_event_study_main", width = 9.0, height = 7.2)
+
+fig_s2_1_caption <- c(
+  "\\par\\vspace{0.35em}",
+  "\\begin{minipage}{\\linewidth}",
+  "\\footnotesize",
+  paste0(
+    "\\textit{Notes:} Callaway \\& Sant'Anna (2021) dynamic event-study ATT estimates for Specification 2 ",
+    "(municipalities with pre-treatment Conservation Units across the 6 core ICMS-E states vs.\\ 8 non-Amazon ",
+    "never-treated control states) over event window $t - g \\in [-6, +12]$ (matching Specification 1), ",
+    "normalized to universal base period $t - g = -1$ with the vertical reference line at $t - g = -0.5$. ",
+    "Top panel uses the full 6-state sample (", scales::comma(res_main_full$summary$n_treated), " treated and ",
+    scales::comma(res_main_full$summary$n_control), " control municipalities; overall ATT = ",
+    sprintf("%.4f", res_main_full$summary$att_pp), " pp, SE = ",
+    sprintf("%.4f", res_main_full$summary$se_pp), "). ",
+    "Bottom panel restricts to 1980--2025 border-unchanged municipalities (",
+    scales::comma(res_main_unch$summary$n_treated), " treated and ",
+    scales::comma(res_main_unch$summary$n_control), " control municipalities; overall ATT = ",
+    sprintf("%.4f", res_main_unch$summary$att_pp), " pp, SE = ",
+    sprintf("%.4f", res_main_unch$summary$se_pp), "). ",
+    "Both panels share a common vertical axis; error bars denote pointwise 95\\% confidence intervals clustered by municipality (1,000 multiplier bootstrap draws)."
+  ),
+  "\\end{minipage}"
+)
+writeLines(fig_s2_1_caption, file.path(FIG_DIR, "fig_spec2_1_event_study_main_caption.tex"))
+
+fig_s2_1
+```
+
+---
+
+## 6. Figure S2.2 — Faceted Ceará Placebo vs. Main 6-State Event Study
+
+**Overview:**
+
+1. Compare the 6-state core enactment event study (`ICMS-E`) side by side with the Ceará placebo (`Ceará Placebo`, where UCs are excluded from the ICMS-E formula) on a shared y-axis over $t - g \in [-6, +12]$ with `xintercept = -0.5`.
+2. Export `.png`, `.pdf`, and `fig_spec2_2_ceara_placebo_caption.tex`.
+
+```{r}
+#| label: spec2-fig2-ceara-placebo
+#| fig-width: 9.2
+#| fig-height: 4.5
+
+es_ce_comp <- bind_rows(
+  res_main_full$es |> mutate(panel = "Core ICMS-E (6 States)", arm = "ICMS-E"),
+  res_ce_full$es   |> mutate(panel = "Ceará Placebo (No UC Formula)", arm = "Ceará Placebo")
+) |>
+  mutate(
+    panel = factor(panel, levels = c("Core ICMS-E (6 States)", "Ceará Placebo (No UC Formula)")),
+    arm   = factor(arm, levels = c("ICMS-E", "Ceará Placebo"))
+  )
+
+fig_s2_2 <- ggplot(es_ce_comp, aes(x = event_t, y = att, color = arm, fill = arm)) +
+  geom_hline(yintercept = 0, color = "#000000", linewidth = 0.55) +
+  geom_vline(xintercept = -0.5, color = "#595959", linewidth = 0.55) +
+  geom_ribbon(aes(ymin = ci_lo_pt, ymax = ci_hi_pt), alpha = 0.22, color = NA) +
+  geom_line(linewidth = 0.70) +
+  geom_point(size = 1.75) +
+  facet_wrap(~ panel, ncol = 2, scales = "fixed") +
+  scale_color_manual(values = c("ICMS-E" = PAL[["primary"]], "Ceará Placebo" = PAL[["primary_light"]])) +
+  scale_fill_manual(values  = c("ICMS-E" = PAL[["primary"]], "Ceará Placebo" = PAL[["primary_light"]])) +
+  scale_x_continuous(breaks = seq(ES_MIN, ES_MAX, by = 3L)) +
+  labs(
+    title    = "Specification 2: Core ICMS-E States vs. Ceará Placebo",
+    subtitle = NULL,
+    x        = expression("Event Time Relative to Enactment (" * italic(t) - italic(g) * ", Years)"),
+    y        = "ATT on Annual Land Use Conversion (pp)",
+    caption  = NULL
+  ) +
+  theme_icmse() +
+  guides(fill = "none")
+
+save_fig(fig_s2_2, "fig_spec2_2_ceara_placebo", width = 9.2, height = 4.5)
+
+fig_s2_2_caption <- c(
+  "\\par\\vspace{0.35em}",
+  "\\begin{minipage}{\\linewidth}",
+  "\\footnotesize",
+  paste0(
+    "\\textit{Notes:} Faceted comparison of Callaway \\& Sant'Anna (2021) dynamic ATTs over $t - g \\in [-6, +12]$ ",
+    "(vertical enactment line at $t - g = -0.5$) for the 6 core ICMS-E states ",
+    "(left; overall ATT = ", sprintf("%.4f", res_main_full$summary$att_pp), " pp, SE = ",
+    sprintf("%.4f", res_main_full$summary$se_pp), ") and the Cear\\'{a} placebo (right; enacted 2008, ",
+    "baseline 2006, UCs excluded from Cear\\'{a}'s ICMS-E formula; ",
+    scales::comma(res_ce_full$summary$n_treated), " treated and ",
+    scales::comma(res_ce_full$summary$n_control), " control municipalities; overall ATT = ",
+    sprintf("%.4f", res_ce_full$summary$att_pp), " pp, SE = ",
+    sprintf("%.4f", res_ce_full$summary$se_pp), "). ",
+    "Shaded ribbons denote pointwise 95\\% confidence intervals clustered by municipality."
+  ),
+  "\\end{minipage}"
+)
+writeLines(fig_s2_2_caption, file.path(FIG_DIR, "fig_spec2_2_ceara_placebo_caption.tex"))
+
+fig_s2_2
+```
+
+---
+
+## 7. Pooled 2 $\times$ 2 Heterogeneity Analysis (Baseline UC Share $\times$ Baseline Production)
+
+**Overview:**
+
+1. Estimate Callaway & Sant'Anna (2021) separately for each of the four pooled 2 $\times$ 2 quadrants (`Low UC / Low Production`, `Low UC / High Production`, `High UC / Low Production`, `High UC / High Production`) on both the **Full Sample** and the **Border-Unchanged (1980–2025)** companion panel.
+2. Export `tab_spec2_quadrant_att.csv` and `tab_spec2_quadrant_att.tex` (`booktabs`).
+3. Plot the 2 $\times$ 2 faceted event-study small multiples (`fig_spec2_3_quadrant_event_studies`) over $t - g \in [-6, +12]$ with `xintercept = -0.5`, a shared y-axis, and standalone LaTeX caption.
+
+```{r}
+#| label: spec2-quadrant-estimation
+#| fig-width: 9.2
+#| fig-height: 6.4
+
+QUAD_LEVELS <- c(
+  "Low UC / Low Production",
+  "Low UC / High Production",
+  "High UC / Low Production",
+  "High UC / High Production"
+)
+
+run_quadrant_suite <- function(df, sample_tag) {
+  map(QUAD_LEVELS, function(q) {
+    sub_df <- df |> filter(quadrant == q)
+    out <- run_cs_did(sub_df, label = paste0(q, " [", sample_tag, "]"))
+    out$summary <- out$summary |> mutate(sample = sample_tag, quadrant = q)
+    out$es      <- out$es      |> mutate(sample = sample_tag, quadrant = q)
+    out
+  }) |>
+    set_names(QUAD_LEVELS)
+}
+
+quad_full_list <- run_quadrant_suite(df_spec2_main,      "Full")
+quad_unch_list <- run_quadrant_suite(df_spec2_main_unch, "Unchanged")
+
+quad_summary_tbl <- bind_rows(
+  map_dfr(quad_full_list, "summary"),
+  map_dfr(quad_unch_list, "summary")
+) |>
+  mutate(quadrant = factor(quadrant, levels = QUAD_LEVELS)) |>
+  arrange(sample, quadrant)
+
+write_csv(quad_summary_tbl, file.path(TAB_DIR, "tab_spec2_quadrant_att.csv"))
+
+quad_tex <- quad_summary_tbl |>
+  transmute(
+    Sample          = sample,
+    Quadrant        = as.character(quadrant),
+    `ATT (pp)`      = paste0(sprintf("%.4f", att_pp), fmt_stars(p_value)),
+    `SE (pp)`       = sprintf("(%.4f)", se_pp),
+    `95% CI`        = sprintf("[%.4f, %.4f]", ci_lo_pp, ci_hi_pp),
+    `Pre-Trend p`   = if_else(is.na(pretrend_pval), "--", sprintf("%.3f", pretrend_pval)),
+    `Treated Munis` = scales::comma(n_treated),
+    `Control Munis` = scales::comma(n_control)
+  ) |>
+  knitr::kable(format = "latex", booktabs = TRUE, align = "llccccrr",
+               caption = "Specification 2: Pooled 2 $\\times$ 2 Heterogeneity ATT Estimates (Baseline UC Share $\\times$ Baseline Production)")
+
+writeLines(as.character(quad_tex), file.path(TAB_DIR, "tab_spec2_quadrant_att.tex"))
+
+cat("=== SPEC 2 POOLED 2x2 QUADRANT ATT SUMMARY ===\n")
+print(quad_summary_tbl, width = Inf)
+
+# Figure S2.3: 2x2 Faceted Event Studies (Full Sample)
+es_quad_df <- map_dfr(quad_full_list, "es") |>
+  mutate(quadrant = factor(quadrant, levels = QUAD_LEVELS))
+
+fig_s2_3 <- ggplot(es_quad_df, aes(x = event_t, y = att)) +
+  geom_hline(yintercept = 0, color = "#000000", linewidth = 0.55) +
+  geom_vline(xintercept = -0.5, color = "#595959", linewidth = 0.55) +
+  geom_ribbon(aes(ymin = ci_lo_pt, ymax = ci_hi_pt, fill = "95% CI"), alpha = 0.24) +
+  geom_line(aes(color = "ICMS-E"), linewidth = 0.70) +
+  geom_point(aes(color = "ICMS-E"), size = 1.65) +
+  facet_wrap(~ quadrant, ncol = 2, scales = "fixed") +
+  scale_color_manual(values = c("ICMS-E" = PAL[["primary"]])) +
+  scale_fill_manual(values  = c("95% CI" = PAL[["primary_light"]])) +
+  scale_x_continuous(breaks = seq(ES_MIN, ES_MAX, by = 3L)) +
+  labs(
+    title    = "Specification 2: Dynamic Enactment Effects by Baseline UC and Production Quadrant",
+    subtitle = NULL,
+    x        = expression("Event Time Relative to ICMS-E Enactment (" * italic(t) - italic(g) * ", Years)"),
+    y        = "ATT on Annual Land Use Conversion (pp)",
+    caption  = NULL
+  ) +
+  theme_icmse() +
+  guides(
+    color = guide_legend(order = 1),
+    fill  = guide_legend(order = 2)
+  )
+
+save_fig(fig_s2_3, "fig_spec2_3_quadrant_event_studies", width = 9.2, height = 6.4)
+
+fig_s2_3_caption <- c(
+  "\\par\\vspace{0.35em}",
+  "\\begin{minipage}{\\linewidth}",
+  "\\footnotesize",
+  paste0(
+    "\\textit{Notes:} Callaway \\& Sant'Anna (2021) dynamic event-study ATT estimates over $t - g \\in [-6, +12]$ ",
+    "(vertical enactment line at $t - g = -0.5$) across the four pooled ",
+    "2 $\\times$ 2 baseline heterogeneity quadrants (Full Sample, 6 core ICMS-E states vs.\\ 8 non-Amazon ",
+    "never-treated controls). Quadrants split eligible municipalities at arm-specific medians of predetermined ",
+    "baseline Conservation Unit area share and baseline real ICMS production (2025 BRL). ",
+    "Shaded bands denote pointwise 95\\% confidence intervals clustered by municipality."
+  ),
+  "\\end{minipage}"
+)
+writeLines(fig_s2_3_caption, file.path(FIG_DIR, "fig_spec2_3_quadrant_event_studies_caption.tex"))
+
+fig_s2_3
+```
+
+---
+
+## 8. State-by-State 2 $\times$ 2 Heterogeneity Robustness (`group4_arm_icms`)
+
+**Overview:**
+
+1. Use `spec2_did_state_by_state_grouped.csv` (Full Sample, where every focal state has adequate cell counts) with the arm-balanced `group4_arm_icms` quadrant classification.
+2. Estimate `did::att_gt()` for each `(focal_state, quadrant)` cell with at least 5 treated and 5 control municipalities (skipping degenerate cells gracefully via `tryCatch`).
+3. Map `group4_arm_icms` labels cleanly to the four standardized `QUAD_LEVELS` facets, order adopting states chronologically by enactment year (`PR, MG, RS, PE, MS, RJ`), document the omitted MS thin cell ($n = 4$) in the LaTeX caption, and export `tab_spec2_state_quadrant_att.csv` and `fig_spec2_4_state_quadrant_att.*`.
+
+```{r}
+#| label: spec2-state-by-state-quadrants
+#| fig-width: 9.2
+#| fig-height: 6.0
+
+sbs_cells <- df_spec2_sbs |>
+  filter(focal_state != "CE", !is.na(group4_arm_icms)) |>
+  distinct(focal_state, group4_arm_icms) |>
+  arrange(focal_state, group4_arm_icms)
+
+sbs_results <- pmap_dfr(sbs_cells, function(focal_state, group4_arm_icms) {
+  sub_df <- df_spec2_sbs |>
+    filter(.data$focal_state == !!focal_state, .data$group4_arm_icms == !!group4_arm_icms) |>
+    mutate(
+      treated    = as.integer(uf == !!focal_state),
+      enact_year = as.integer(focal_enact_year)
+    )
+
+  n_t <- n_distinct(sub_df$code_muni[sub_df$treated == 1L])
+  n_c <- n_distinct(sub_df$code_muni[sub_df$treated == 0L])
+
+  if (n_t < 5L || n_c < 5L) {
+    return(tibble(
+      focal_state = focal_state, quadrant = group4_arm_icms,
+      att_pp = NA_real_, se_pp = NA_real_, p_value = NA_real_,
+      ci_lo_pp = NA_real_, ci_hi_pp = NA_real_,
+      n_treated = n_t, n_control = n_c, status = "skipped_thin_cell"
+    ))
+  }
+
+  tryCatch({
+    res <- run_cs_did(sub_df, label = paste0(focal_state, " - ", group4_arm_icms), biters = 500L)
+    res$summary |>
+      transmute(
+        focal_state = !!focal_state,
+        quadrant    = !!group4_arm_icms,
+        att_pp, se_pp, p_value, ci_lo_pp, ci_hi_pp,
+        n_treated, n_control,
+        status = "ok"
+      )
+  }, error = function(e) {
+    tibble(
+      focal_state = focal_state, quadrant = group4_arm_icms,
+      att_pp = NA_real_, se_pp = NA_real_, p_value = NA_real_,
+      ci_lo_pp = NA_real_, ci_hi_pp = NA_real_,
+      n_treated = n_t, n_control = n_c, status = paste0("error: ", conditionMessage(e))
+    )
+  })
+})
+
+write_csv(sbs_results, file.path(TAB_DIR, "tab_spec2_state_quadrant_att.csv"))
+
+cat("=== STATE-BY-STATE 2x2 QUADRANT ATT SUMMARY (FULL SAMPLE) ===\n")
+print(sbs_results, n = 30, width = Inf)
+
+# Normalize quadrant labels regardless of slash/underscore/Prod/Production formatting
+state_order_chrono <- state_class |>
+  filter(has_raw_icms_e_data == 1L) |>
+  arrange(enact_year) |>
+  pull(uf)
+
+sbs_plot_df <- sbs_results |>
+  filter(status == "ok", is.finite(att_pp)) |>
+  mutate(
+    quadrant_clean = case_when(
+      str_detect(quadrant, regex("Low.*UC.*Low.*Prod",   ignore_case = TRUE)) ~ "Low UC / Low Production",
+      str_detect(quadrant, regex("Low.*UC.*High.*Prod",  ignore_case = TRUE)) ~ "Low UC / High Production",
+      str_detect(quadrant, regex("High.*UC.*Low.*Prod",  ignore_case = TRUE)) ~ "High UC / Low Production",
+      str_detect(quadrant, regex("High.*UC.*High.*Prod", ignore_case = TRUE)) ~ "High UC / High Production",
+      TRUE ~ as.character(quadrant)
+    ),
+    quadrant_clean = factor(quadrant_clean, levels = QUAD_LEVELS),
+    focal_state    = factor(focal_state, levels = state_order_chrono)
+  )
+
+stopifnot(!any(is.na(sbs_plot_df$quadrant_clean)))
+
+fig_s2_4 <- ggplot(sbs_plot_df, aes(x = focal_state, y = att_pp)) +
+  geom_hline(yintercept = 0, color = "#000000", linewidth = 0.55) +
+  geom_errorbar(
+    aes(ymin = ci_lo_pp, ymax = ci_hi_pp),
+    width = 0.22, linewidth = 0.55, color = PAL[["primary_light"]]
+  ) +
+  geom_point(size = 2.5, color = PAL[["primary"]]) +
+  facet_wrap(~ quadrant_clean, ncol = 2, scales = "fixed") +
+  labs(
+    title    = "Specification 2: State-by-State Enactment ATTs Across Baseline Quadrants",
+    subtitle = NULL,
+    x        = "Adopting State (UF, Ordered by Enactment Year)",
+    y        = "Overall ATT on Annual Land Use Conversion (pp)",
+    caption  = NULL
+  ) +
+  theme_icmse() +
+  theme(panel.spacing = unit(1.1, "lines"))
+
+save_fig(fig_s2_4, "fig_spec2_4_state_quadrant_att", width = 9.2, height = 6.0)
+
+fig_s2_4_caption <- c(
+  "\\par\\vspace{0.35em}",
+  "\\begin{minipage}{\\linewidth}",
+  "\\footnotesize",
+  paste0(
+    "\\textit{Notes:} State-by-state Callaway \\& Sant'Anna (2021) overall ATT estimates across the four ",
+    "arm-balanced baseline quadrants (\\texttt{group4\\_arm\\_icms}, Full Sample) for each of the 6 core ",
+    "ICMS-E states (ordered chronologically by enactment year: PR 1992, MG 1997, RS 1998, PE 2001, MS 2002, RJ 2009) ",
+    "paired against the 8 non-Amazon never-treated control states. ",
+    "Mato Grosso do Sul (MS) is omitted from the Low UC / Low Production quadrant because fewer than five ",
+    "treated municipalities fall into that cell ($n = 4$). ",
+    "Vertical error bars denote 95\\% confidence intervals clustered by municipality."
+  ),
+  "\\end{minipage}"
+)
+writeLines(fig_s2_4_caption, file.path(FIG_DIR, "fig_spec2_4_state_quadrant_att_caption.tex"))
+
+fig_s2_4
+```
+
+---
+
+## 9. Export Manifest Verification
+
+**Overview:**
+
+1. Verify that all Specification 2 tables (`.csv` and `.tex`) and figures (`.png`, `.pdf`, and `*_caption.tex`) were written to `output/tables/` and `output/figures/`.
+
+```{r}
+#| label: spec2-manifest
+
+expected_files <- c(
+  file.path(TAB_DIR, "spec2_uc_share_1991_cohort.csv"),
+  file.path(TAB_DIR, "tab_spec2_att_summary.csv"),
+  file.path(TAB_DIR, "tab_spec2_att_summary.tex"),
+  file.path(TAB_DIR, "tab_spec2_cohort_att.csv"),
+  file.path(TAB_DIR, "tab_spec2_cohort_att.tex"),
+  file.path(TAB_DIR, "tab_spec2_quadrant_att.csv"),
+  file.path(TAB_DIR, "tab_spec2_quadrant_att.tex"),
+  file.path(TAB_DIR, "tab_spec2_state_quadrant_att.csv"),
+  file.path(FIG_DIR, "fig_spec2_0_uc_share_trends.png"),
+  file.path(FIG_DIR, "fig_spec2_0_uc_share_trends.pdf"),
+  file.path(FIG_DIR, "fig_spec2_0_uc_share_trends_caption.tex"),
+  file.path(FIG_DIR, "fig_spec2_1_event_study_main.png"),
+  file.path(FIG_DIR, "fig_spec2_1_event_study_main.pdf"),
+  file.path(FIG_DIR, "fig_spec2_1_event_study_main_caption.tex"),
+  file.path(FIG_DIR, "fig_spec2_2_ceara_placebo.png"),
+  file.path(FIG_DIR, "fig_spec2_2_ceara_placebo.pdf"),
+  file.path(FIG_DIR, "fig_spec2_2_ceara_placebo_caption.tex"),
+  file.path(FIG_DIR, "fig_spec2_3_quadrant_event_studies.png"),
+  file.path(FIG_DIR, "fig_spec2_3_quadrant_event_studies.pdf"),
+  file.path(FIG_DIR, "fig_spec2_3_quadrant_event_studies_caption.tex"),
+  file.path(FIG_DIR, "fig_spec2_4_state_quadrant_att.png"),
+  file.path(FIG_DIR, "fig_spec2_4_state_quadrant_att.pdf"),
+  file.path(FIG_DIR, "fig_spec2_4_state_quadrant_att_caption.tex")
+)
+
+manifest <- tibble(
+  file   = expected_files,
+  exists = file.exists(expected_files),
+  kb     = round(file.info(expected_files)$size / 1024, 1)
+)
+
+print(manifest, n = Inf)
+stopifnot(all(manifest$exists))
+cat("\nAll Specification 2 outputs verified successfully.\n")
+```
